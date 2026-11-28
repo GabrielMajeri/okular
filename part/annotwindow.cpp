@@ -12,24 +12,30 @@
 
 // qt/kde includes
 #include <KLocalizedString>
-#include <KStandardAction>
+#include <KMessageBox>
 #include <KTextEdit>
 #include <QAction>
 #include <QApplication>
 #include <QBoxLayout>
-#include <QDebug>
+#include <QClipboard>
 #include <QEvent>
 #include <QFont>
-#include <QFontInfo>
 #include <QFontMetrics>
+#include <QGraphicsDropShadowEffect>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QLayout>
 #include <QList>
 #include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPalette>
+#include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QSizeGrip>
 #include <QStyle>
 #include <QTimer>
@@ -38,25 +44,44 @@
 // local includes
 #include "core/annotations.h"
 #include "core/document.h"
+#include "core/utils.h"
+#include "highlighttoolbar.h"
 #include "latexrenderer.h"
-#include <KMessageBox>
-#include <core/utils.h>
+#include "settings.h"
 
-class CloseButton : public QPushButton
+namespace
+{
+QIcon createColorSwatchIcon(const QColor &color)
+{
+    QPixmap pix(14, 14);
+    pix.fill(Qt::transparent);
+    QPainter p(&pix);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(color.darker(140), 1));
+    p.setBrush(color);
+    p.drawEllipse(1, 1, 12, 12);
+    return QIcon(pix);
+}
+}
+
+class CloseButton : public QToolButton
 {
     Q_OBJECT
 
 public:
-    explicit CloseButton(QWidget *parent = Q_NULLPTR)
-        : QPushButton(parent)
+    explicit CloseButton(QWidget *parent = nullptr)
+        : QToolButton(parent)
     {
+        setObjectName(QStringLiteral("AnnotWindowCloseBtn"));
+        setAutoRaise(true);
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        QSize size = QSize(14, 14);
-        setFixedSize(size);
-        setIcon(style()->standardIcon(QStyle::SP_DockWidgetCloseButton));
-        setIconSize(size);
+        setFixedSize(22, 22);
+        setIconSize(QSize(14, 14));
+        const QIcon closeIcon = QIcon::fromTheme(QStringLiteral("window-close"));
+        setIcon(!closeIcon.isNull() ? closeIcon : style()->standardIcon(QStyle::SP_DockWidgetCloseButton));
         setToolTip(i18n("Close this note"));
         setCursor(Qt::ArrowCursor);
+        setFocusPolicy(Qt::NoFocus);
     }
 };
 
@@ -67,27 +92,53 @@ class MovableTitle : public QWidget
 public:
     explicit MovableTitle(AnnotWindow *parent, int numberPreviousAnnotation = 0)
         : QWidget(parent)
+        , m_annotWindow(parent)
     {
         countPreviousAnnotation = numberPreviousAnnotation;
 
-        // First zone: titleLabel + buttonClose
         QVBoxLayout *mainlay = new QVBoxLayout(this);
         mainlay->setContentsMargins(0, 0, 0, 0);
-        mainlay->setSpacing(0);
-        // close button row
-        QHBoxLayout *buttonlay = new QHBoxLayout();
-        titleLabel = new QLabel(this);
-        QFont f = titleLabel->font();
-        f.setBold(true);
-        titleLabel->setFont(f);
-        titleLabel->setCursor(Qt::SizeAllCursor);
-        buttonlay->addWidget(titleLabel);
-        dateLabel = new QLabel(this);
-        buttonlay->addWidget(dateLabel);
-        CloseButton *close = new CloseButton(this);
-        connect(close, &QAbstractButton::clicked, parent, &QWidget::close);
-        buttonlay->addWidget(close);
+        mainlay->setSpacing(4);
 
+        // Header row: Author + Timestamp on the left, Options (...) and Close (x) on the right
+        QHBoxLayout *headerLay = new QHBoxLayout();
+        headerLay->setContentsMargins(0, 0, 0, 0);
+        headerLay->setSpacing(6);
+
+        authorAndDateLabel = new QLabel(this);
+        authorAndDateLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        authorAndDateLabel->setCursor(Qt::SizeAllCursor);
+        authorAndDateLabel->setTextFormat(Qt::RichText);
+        headerLay->addWidget(authorAndDateLabel);
+
+        optionButton = new QToolButton(this);
+        optionButton->setObjectName(QStringLiteral("AnnotWindowOptionsBtn"));
+        optionButton->setAutoRaise(true);
+        optionButton->setFocusPolicy(Qt::NoFocus);
+        optionButton->setFixedSize(22, 22);
+        optionButton->setToolTip(i18n("Options"));
+        const QIcon menuIcon = QIcon::fromTheme(QStringLiteral("overflow-menu"));
+        if (!menuIcon.isNull()) {
+            optionButton->setIcon(menuIcon);
+            optionButton->setIconSize(QSize(14, 14));
+        } else {
+            optionButton->setText(QStringLiteral("⋯"));
+        }
+        headerLay->addWidget(optionButton);
+
+        CloseButton *closeBtn = new CloseButton(this);
+        connect(closeBtn, &QAbstractButton::clicked, parent, [parent]() {
+            if (parent->isNewComment()) {
+                parent->cancelAndClose();
+            } else {
+                parent->commitAndClose();
+            }
+        });
+        headerLay->addWidget(closeBtn);
+
+        mainlay->addLayout(headerLay);
+
+        // Previous reply history (if any)
         QScrollArea *scrollArea = new QScrollArea(this);
         scrollArea->setWidgetResizable(true);
         scrollArea->setFrameStyle(QFrame::NoFrame);
@@ -95,96 +146,54 @@ public:
         QWidget *scrollContainer = new QWidget(scrollArea);
         QVBoxLayout *scrollLayout = new QVBoxLayout(scrollContainer);
         scrollLayout->setContentsMargins(0, 0, 0, 0);
+        scrollLayout->setSpacing(4);
 
         for (qsizetype i = 0; i < numberPreviousAnnotation; i++) {
-            // For authorLabel
             QLabel *newAuthorLabel = new QLabel(this);
             newAuthorLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
             listPreviousAuthorAndDateLabel.append(newAuthorLabel);
             scrollLayout->addWidget(newAuthorLabel);
 
-            // For contents
             QLabel *newContentsLabel = new QLabel(this);
+            newContentsLabel->setWordWrap(true);
             newContentsLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
             listPreviousContentLabel.append(newContentsLabel);
             scrollLayout->addWidget(newContentsLabel);
 
-            // Add a horizontal black line after each comment
             QFrame *line = new QFrame(scrollContainer);
             line->setFrameShape(QFrame::HLine);
-            line->setFrameShadow(QFrame::Sunken);
-            line->setStyleSheet(QStringLiteral("color: rgba(0,0,0,0.1);"));
+            line->setFrameShadow(QFrame::Plain);
             scrollLayout->addWidget(line);
         }
 
         scrollArea->setWidget(scrollContainer);
+        if (numberPreviousAnnotation > 0) {
+            mainlay->addWidget(scrollArea);
+        } else {
+            scrollArea->hide();
+        }
+        setScrollArea(scrollArea);
 
-        // Third zone: authorAndDateLabel (author name with date)
-        authorAndDateLabel = new QLabel(this);
-        authorAndDateLabel->setContentsMargins(0, 10, 0, 0);
-        authorAndDateLabel->setStyleSheet(QStringLiteral("font-weight: bold; color: black"));
-        authorAndDateLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-        authorAndDateLabel->setCursor(Qt::SizeAllCursor);
-
-        // Last zone: Useful properties for editable text zone
-        QFrame *bottomFrame = new QFrame(this);
-        QVBoxLayout *bottomLayout = new QVBoxLayout(bottomFrame);
-        bottomLayout->setContentsMargins(0, 0, 0, 0);
-        bottomLayout->setSpacing(0);
-
-        QHBoxLayout *optionlay = new QHBoxLayout();
-        optionlay->addWidget(authorAndDateLabel);
-        optionButton = new QToolButton(this);
-        QString opttext = i18n("Options");
-        optionButton->setText(opttext);
-        optionButton->setAutoRaise(true);
-        QSize s = QFontMetrics(optionButton->font()).boundingRect(opttext).size() + QSize(8, 8);
-        optionButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        optionButton->setFixedSize(s);
-        optionlay->addWidget(optionButton);
-        // ### disabled for now
-        optionButton->hide();
+        // Optional LaTeX render toggle
         latexButton = new QToolButton(this);
-        QHBoxLayout *latexlay = new QHBoxLayout();
         QString latextext = i18n("This annotation may contain LaTeX code.\nClick here to render.");
         latexButton->setText(latextext);
         latexButton->setAutoRaise(true);
-        s = QFontMetrics(latexButton->font()).boundingRect(0, 0, this->width(), this->height(), 0, latextext).size() + QSize(8, 8);
+        QSize s = QFontMetrics(latexButton->font()).boundingRect(0, 0, 260, 100, 0, latextext).size() + QSize(8, 8);
         latexButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         latexButton->setFixedSize(s);
         latexButton->setCheckable(true);
         latexButton->setVisible(false);
-        latexlay->addSpacing(1);
-        latexlay->addWidget(latexButton);
-        latexlay->addSpacing(1);
         connect(latexButton, &QToolButton::clicked, parent, &AnnotWindow::renderLatex);
         connect(parent, &AnnotWindow::containsLatex, latexButton, &QWidget::setVisible);
+        mainlay->addWidget(latexButton);
 
-        bottomLayout->addLayout(optionlay);
-
-        // Adds all widgets and layouts with mainlay
-        // First zone
-        mainlay->addLayout(buttonlay);
-        // Second zone
-        if (numberPreviousAnnotation > 0) {
-            mainlay->addWidget(scrollArea);
-        }
-        // Third zone
-        mainlay->addWidget(authorAndDateLabel);
-        // Last zone
-        mainlay->addWidget(bottomFrame);
-        mainlay->addLayout(latexlay);
-
-        setScrollArea(scrollArea);
-
-        // Event filters
-        titleLabel->installEventFilter(this);
         authorAndDateLabel->installEventFilter(this);
     }
 
     bool eventFilter(QObject *watched, QEvent *event) override
     {
-        if (watched != titleLabel && watched != authorAndDateLabel) {
+        if (watched != authorAndDateLabel) {
             return false;
         }
 
@@ -199,32 +208,36 @@ public:
             mousePressPos = QPoint();
             break;
         case QEvent::MouseMove: {
+            if (mousePressPos.isNull()) {
+                return false;
+            }
             me = static_cast<QMouseEvent *>(event);
 
-            // viewport info
-            const QPoint topLeftPoint = parentWidget()->parentWidget()->pos();
-            const int viewportHeight = parentWidget()->parentWidget()->height();
-            const int viewportWidth = parentWidget()->parentWidget()->width();
+            const QWidget *container = parentWidget()->parentWidget();
+            if (!container) {
+                return false;
+            }
+            const QPoint topLeftPoint(0, 0);
+            const int viewportHeight = container->height();
+            const int viewportWidth = container->width();
 
-            // annotation's popup window info
             QPoint newPositionPoint = me->pos() - mousePressPos + parentWidget()->pos();
             const int annotHeight = parentWidget()->height();
             const int annotWidth = parentWidget()->width();
 
-            // make sure x is in range
             if (newPositionPoint.x() < topLeftPoint.x()) {
                 newPositionPoint.setX(topLeftPoint.x());
             } else if (newPositionPoint.x() + annotWidth > topLeftPoint.x() + viewportWidth) {
-                newPositionPoint.setX(topLeftPoint.x() + viewportWidth - annotWidth);
+                newPositionPoint.setX(qMax(0, topLeftPoint.x() + viewportWidth - annotWidth));
             }
 
-            // make sure y is in range
             if (newPositionPoint.y() < topLeftPoint.y()) {
                 newPositionPoint.setY(topLeftPoint.y());
             } else if (newPositionPoint.y() + annotHeight > topLeftPoint.y() + viewportHeight) {
-                newPositionPoint.setY(topLeftPoint.y() + viewportHeight - annotHeight);
+                newPositionPoint.setY(qMax(0, topLeftPoint.y() + viewportHeight - annotHeight));
             }
 
+            m_annotWindow->setUserMoved(true);
             parentWidget()->move(newPositionPoint);
             break;
         }
@@ -234,25 +247,29 @@ public:
         return true;
     }
 
-    int numberPreviousAnnotation()
+    int numberPreviousAnnotation() const
     {
         return countPreviousAnnotation;
     }
 
-    void setTitle(const QString &title)
-    {
-        titleLabel->setText(QStringLiteral(" ") + title);
-    }
-
     void setAuthorAndDate(const QString &author, const QDateTime &dt)
     {
-        QString auth;
-        (author.isNull() || author.isEmpty()) ? auth = i18n("Unknown author") : auth = author;
+        QString auth = author.trimmed();
+        if (auth.isEmpty()) {
+            auth = Okular::Settings::identityAuthor().trimmed();
+        }
+        if (auth.isEmpty()) {
+            auth = i18n("Unknown author");
+        }
 
-        QString dateTime;
-        dt.isValid() ? dateTime = QLocale().toString(dt.toTimeSpec(Qt::LocalTime), QLocale::ShortFormat) : dateTime = i18n("No date recognized");
+        const QString dateTime = dt.isValid() ? QLocale().toString(dt.toLocalTime(), QLocale::ShortFormat) : QString();
+        const QString mutedColor = palette().color(QPalette::PlaceholderText).name();
 
-        authorAndDateLabel->setText(QStringLiteral(" %1 (%2)").arg(auth, dateTime));
+        if (dateTime.isEmpty()) {
+            authorAndDateLabel->setText(QStringLiteral("<b>%1</b>").arg(auth.toHtmlEscaped()));
+        } else {
+            authorAndDateLabel->setText(QStringLiteral("<b>%1</b> <span style=\"color:%2; font-size:small;\">%3</span>").arg(auth.toHtmlEscaped(), mutedColor, dateTime.toHtmlEscaped()));
+        }
     }
 
     void connectOptionButton(QObject *recv, const char *method)
@@ -268,13 +285,9 @@ public:
     void setAuthorAndDateAtList(int index, const QString &author, const QDateTime &dt)
     {
         if (index < listPreviousAuthorAndDateLabel.size()) {
-            QString auth;
-            (author.isNull() || author.isEmpty()) ? auth = i18n("Unknown author") : auth = author;
-
-            QString dateTime;
-            dt.isValid() ? dateTime = QLocale().toString(dt.toTimeSpec(Qt::LocalTime), QLocale::ShortFormat) : dateTime = i18n("No date recognized");
-
-            listPreviousAuthorAndDateLabel[index]->setText(QStringLiteral(" > %1 (%2)").arg(auth, dateTime));
+            const QString auth = (author.isNull() || author.isEmpty()) ? i18n("Unknown author") : author;
+            const QString dateTime = dt.isValid() ? QLocale().toString(dt.toLocalTime(), QLocale::ShortFormat) : i18n("No date recognized");
+            listPreviousAuthorAndDateLabel[index]->setText(QStringLiteral("> %1 (%2)").arg(auth, dateTime));
         }
     }
 
@@ -290,40 +303,48 @@ public:
         scrollAr = scrollArea;
     }
 
-    QScrollArea *scrollArea()
+    QScrollArea *scrollArea() const
     {
         return scrollAr;
     }
 
 private:
-    QLabel *titleLabel;
+    AnnotWindow *m_annotWindow = nullptr;
     int countPreviousAnnotation = 0;
     QList<QLabel *> listPreviousAuthorAndDateLabel;
     QList<QLabel *> listPreviousContentLabel;
-    QLabel *dateLabel;
-    QLabel *authorAndDateLabel;
+    QLabel *authorAndDateLabel = nullptr;
     QPoint mousePressPos;
-    QToolButton *optionButton;
-    QToolButton *latexButton;
+    QToolButton *optionButton = nullptr;
+    QToolButton *latexButton = nullptr;
     QScrollArea *scrollAr = nullptr;
 };
 
 // Qt::SubWindow is needed to make QSizeGrip work
-AnnotWindow::AnnotWindow(QWidget *parent, Okular::Annotation *annot, Okular::Document *document, int page)
+AnnotWindow::AnnotWindow(QWidget *parent, Okular::Annotation *annot, Okular::Document *document, int page, bool isNewComment)
     : QFrame(parent, Qt::SubWindow)
     , m_annot(annot)
     , m_document(document)
     , m_page(page)
+    , m_initialContents(annot->contents())
+    , m_isNewComment(isNewComment)
 {
     setAutoFillBackground(true);
-    setFrameStyle(Panel | Raised);
+    setFrameStyle(NoFrame);
     setAttribute(Qt::WA_DeleteOnClose);
     setObjectName(QStringLiteral("AnnotWindow"));
+    setMinimumSize(240, 150);
+    installEventFilter(this);
+
+    auto *shadow = new QGraphicsDropShadowEffect(this);
+    shadow->setBlurRadius(18);
+    shadow->setOffset(0, 4);
+    shadow->setColor(QColor(0, 0, 0, 75));
+    setGraphicsEffect(shadow);
 
     const bool canEditAnnotation = m_document->canModifyPageAnnotation(annot);
 
     int countNumberPreviousAnnotation = 0;
-
     Okular::Annotation *currentAnnot = annot;
     while (currentAnnot) {
         Okular::Annotation *child = currentAnnot->previousAnnotation();
@@ -335,58 +356,87 @@ AnnotWindow::AnnotWindow(QWidget *parent, Okular::Annotation *annot, Okular::Doc
         }
     }
 
+    QVBoxLayout *outerLay = new QVBoxLayout(this);
+    outerLay->setContentsMargins(0, 0, 0, 0);
+    outerLay->setSpacing(0);
+
+    m_accentBar = new QWidget(this);
+    m_accentBar->setFixedHeight(4);
+    outerLay->addWidget(m_accentBar);
+
+    QVBoxLayout *mainlay = new QVBoxLayout();
+    mainlay->setContentsMargins(10, 8, 10, 6);
+    mainlay->setSpacing(6);
+    outerLay->addLayout(mainlay);
+
+    m_title = new MovableTitle(this, countNumberPreviousAnnotation);
+    mainlay->addWidget(m_title);
+
     textEdit = new KTextEdit(this);
+    textEdit->setFrameStyle(QFrame::NoFrame);
     textEdit->setAcceptRichText(false);
-    textEdit->setPlainText(m_annot->contents());
+    textEdit->setPlainText(m_initialContents);
+    textEdit->setPlaceholderText(i18n("Add a comment…"));
     textEdit->installEventFilter(this);
-    textEdit->setUndoRedoEnabled(false);
+    textEdit->setUndoRedoEnabled(true);
+    textEdit->setMinimumHeight(68);
 
-    m_prevCursorPos = textEdit->textCursor().position();
-    m_prevAnchorPos = textEdit->textCursor().anchor();
-
-    connect(textEdit, &KTextEdit::textChanged, this, &AnnotWindow::slotsaveWindowText);
-    connect(textEdit, &KTextEdit::cursorPositionChanged, this, &AnnotWindow::slotsaveWindowText);
-    connect(textEdit, &KTextEdit::aboutToShowContextMenu, this, &AnnotWindow::slotUpdateUndoAndRedoInContextMenu);
+    connect(textEdit, &KTextEdit::textChanged, this, &AnnotWindow::slotTextChanged);
     connect(m_document, &Okular::Document::annotationContentsChangedByUndoRedo, this, &AnnotWindow::slotHandleContentsChangedByUndoRedo);
 
     if (!canEditAnnotation) {
         textEdit->setReadOnly(true);
     }
 
-    QVBoxLayout *mainlay = new QVBoxLayout(this);
-    mainlay->setContentsMargins(2, 2, 2, 2);
-    mainlay->setSpacing(0);
-    m_title = new MovableTitle(this, countNumberPreviousAnnotation);
-    mainlay->addWidget(m_title);
-    mainlay->addWidget(textEdit);
+    mainlay->addWidget(textEdit, 1);
+
     QHBoxLayout *lowerlay = new QHBoxLayout();
-    mainlay->addLayout(lowerlay);
-    lowerlay->addItem(new QSpacerItem(5, 5, QSizePolicy::Expanding, QSizePolicy::Fixed));
+    lowerlay->setContentsMargins(0, 2, 0, 0);
+    lowerlay->setSpacing(6);
+
+    lowerlay->addStretch(1);
+
+    m_cancelBtn = new QPushButton(i18n("Cancel"), this);
+    m_cancelBtn->setObjectName(QStringLiteral("AnnotWindowCancelBtn"));
+    m_cancelBtn->setFlat(true);
+    m_cancelBtn->setFocusPolicy(Qt::NoFocus);
+    connect(m_cancelBtn, &QPushButton::clicked, this, &AnnotWindow::cancelAndClose);
+    lowerlay->addWidget(m_cancelBtn);
+
+    m_postBtn = new QPushButton(m_isNewComment || m_initialContents.isEmpty() ? i18n("Post") : i18n("Save"), this);
+    m_postBtn->setObjectName(QStringLiteral("AnnotWindowPostBtn"));
+    m_postBtn->setFocusPolicy(Qt::NoFocus);
+    connect(m_postBtn, &QPushButton::clicked, this, &AnnotWindow::commitAndClose);
+    lowerlay->addWidget(m_postBtn);
+
     QSizeGrip *sb = new QSizeGrip(this);
-    lowerlay->addWidget(sb);
+    lowerlay->addWidget(sb, 0, Qt::AlignBottom);
+
+    if (!canEditAnnotation) {
+        m_cancelBtn->hide();
+        m_postBtn->hide();
+    }
+
+    mainlay->addLayout(lowerlay);
 
     m_latexRenderer = new GuiUtils::LatexRenderer();
-    // The Q_EMIT below is not wrong even if emitting signals from the constructor it's usually wrong
-    // in this case the signal it's connected to inside MovableTitle constructor a few lines above
     Q_EMIT containsLatex(GuiUtils::LatexRenderer::mightContainLatex(m_annot->contents())); // clazy:exclude=incorrect-emit
 
-    m_title->setTitle(m_annot->window().summary());
     m_title->connectOptionButton(this, SLOT(slotOptionBtn()));
 
-    setGeometry(10, 10, 300, 300);
+    resize(300, 210);
 
     reloadInfo();
+    updateButtonStates();
 
     QScrollArea *scrollArea = m_title->scrollArea();
-    if (scrollArea) {
-        // Adapt the size of the scrollArea between 5 and 125px that depends of the content height size.
+    if (scrollArea && countNumberPreviousAnnotation > 0) {
         if (scrollArea->widget() && scrollArea->widget()->layout()) {
             int contentHeight = scrollArea->widget()->layout()->sizeHint().height();
-            int finalHeight = qBound(5, contentHeight + 5, 135);
+            int finalHeight = qBound(5, contentHeight + 5, 110);
             scrollArea->setFixedHeight(finalHeight);
         }
 
-        // Put the scrollbar at the lowest position (to show firstly the most recent comments)
         if (scrollArea->verticalScrollBar()) {
             QTimer::singleShot(20, this, [scrollArea]() { scrollArea->verticalScrollBar()->setValue(scrollArea->verticalScrollBar()->maximum()); });
         }
@@ -409,8 +459,75 @@ void AnnotWindow::updateAnnotation(Okular::Annotation *a)
     m_annot = a;
 }
 
+bool AnnotWindow::isUserMoved() const
+{
+    return m_userMoved;
+}
+
+void AnnotWindow::setUserMoved(bool moved)
+{
+    m_userMoved = moved;
+}
+
+bool AnnotWindow::isNewComment() const
+{
+    return m_isNewComment && !m_committed;
+}
+
+void AnnotWindow::commitAndClose()
+{
+    if (m_closing) {
+        return;
+    }
+
+    const QString newContents = textEdit->toPlainText();
+    if (m_isNewComment && !m_committed && newContents.trimmed().isEmpty()) {
+        cancelAndClose();
+        return;
+    }
+
+    m_closing = true;
+    if (m_annot && m_document->canModifyPageAnnotation(m_annot) && newContents != m_annot->contents()) {
+        const int cursorPos = textEdit->textCursor().position();
+        m_document->editPageAnnotationContents(m_page, m_annot, newContents, cursorPos, 0, 0);
+        m_committed = true;
+        m_isNewComment = false;
+        m_initialContents = newContents;
+    } else if (!newContents.trimmed().isEmpty()) {
+        m_committed = true;
+        m_isNewComment = false;
+    }
+
+    close();
+}
+
+void AnnotWindow::cancelAndClose()
+{
+    if (m_closing) {
+        return;
+    }
+    m_closing = true;
+
+    if (m_isNewComment && !m_committed && m_annot && m_document->canRemovePageAnnotation(m_annot)) {
+        Okular::Document *doc = m_document;
+        Okular::Annotation *annotToRemove = m_annot;
+        const int page = m_page;
+        m_annot = nullptr;
+        // removePageAnnotation triggers PageView::notifyPageChanged synchronously,
+        // which removes and deletes this AnnotWindow from m_annowindows.
+        doc->removePageAnnotation(page, annotToRemove);
+        return;
+    }
+
+    close();
+}
+
 void AnnotWindow::reloadInfo()
 {
+    if (!m_annot) {
+        return;
+    }
+
     QColor newcolor;
     if (m_annot->subType() == Okular::Annotation::AText) {
         Okular::TextAnnotation *textAnn = static_cast<Okular::TextAnnotation *>(m_annot);
@@ -419,15 +536,10 @@ void AnnotWindow::reloadInfo()
         }
     }
     if (!newcolor.isValid()) {
-        newcolor = m_annot->style().color().isValid() ? QColor(m_annot->style().color().red(), m_annot->style().color().green(), m_annot->style().color().blue(), 255) : Qt::yellow;
+        newcolor = m_annot->style().color().isValid() ? QColor(m_annot->style().color().red(), m_annot->style().color().green(), m_annot->style().color().blue(), 255) : QColor(0xff, 0xf2, 0x75);
     }
-    if (newcolor != m_color) {
-        m_color = newcolor;
-        setPalette(QPalette(m_color));
-        QPalette pl = textEdit->palette();
-        pl.setColor(QPalette::Base, m_color);
-        textEdit->setPalette(pl);
-    }
+    m_color = newcolor;
+    updateThemeStyle();
 
     Okular::Annotation *parent = m_annot;
     Okular::Annotation *child = nullptr;
@@ -442,7 +554,6 @@ void AnnotWindow::reloadInfo()
         } else {
             break;
         }
-
         count--;
     }
 
@@ -457,30 +568,39 @@ int AnnotWindow::pageNumber() const
 void AnnotWindow::showEvent(QShowEvent *event)
 {
     QFrame::showEvent(event);
-
-    // focus the content area by default
     textEdit->setFocus();
+}
+
+void AnnotWindow::changeEvent(QEvent *event)
+{
+    QFrame::changeEvent(event);
+    if (!m_updatingStyle && (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange)) {
+        updateThemeStyle();
+        if (m_annot) {
+            m_title->setAuthorAndDate(m_annot->author(), m_annot->modificationDate());
+        }
+    }
 }
 
 bool AnnotWindow::eventFilter(QObject *watched, QEvent *event)
 {
-    if (watched == textEdit) {
+    if (watched == this && event->type() == QEvent::MouseButtonPress) {
+        raise();
+    } else if (watched == textEdit) {
         if (event->type() == QEvent::ShortcutOverride) {
             QKeyEvent *keyEvent = static_cast<QKeyEvent *>(event);
-            if (keyEvent->key() == Qt::Key_Escape) {
+            const bool isCtrlEnter = (keyEvent->modifiers() & Qt::ControlModifier) && (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter);
+            if (keyEvent->key() == Qt::Key_Escape || isCtrlEnter) {
                 event->accept();
                 return true;
             }
         } else if (event->type() == QEvent::KeyPress) {
             QKeyEvent *keyEvent = static_cast<QKeyEvent *>(event);
-            if (keyEvent == QKeySequence::Undo) {
-                m_document->undo();
-                return true;
-            } else if (keyEvent == QKeySequence::Redo) {
-                m_document->redo();
+            if ((keyEvent->modifiers() & Qt::ControlModifier) && (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter)) {
+                commitAndClose();
                 return true;
             } else if (keyEvent->key() == Qt::Key_Escape) {
-                close();
+                cancelAndClose();
                 return true;
             }
         } else if (event->type() == QEvent::FocusIn) {
@@ -490,68 +610,61 @@ bool AnnotWindow::eventFilter(QObject *watched, QEvent *event)
     return QFrame::eventFilter(watched, event);
 }
 
-void AnnotWindow::slotUpdateUndoAndRedoInContextMenu(QMenu *menu)
+void AnnotWindow::slotOptionBtn()
 {
-    if (!menu) {
+    if (!m_annot) {
         return;
     }
 
-    QList<QAction *> actionList = menu->actions();
-    enum { UndoAct, RedoAct, CutAct, CopyAct, PasteAct, ClearAct, SelectAllAct, NCountActs };
+    QMenu menu(this);
+    const bool canEdit = m_document->canModifyPageAnnotation(m_annot);
 
-    QAction *kundo = KStandardAction::create(
-        KStandardAction::Undo,
-        m_document,
-        [doc = m_document] {
-            // We need a QueuedConnection because undoing may end up destroying the menu this action is on
-            // because it will undo the addition of the annotation. If it's not queued things gets unhappy
-            // because the menu is destroyed in the middle of processing the click on the menu itself
-            QMetaObject::invokeMethod(doc, &Okular::Document::undo, Qt::QueuedConnection);
-        },
-        menu);
-    QAction *kredo = KStandardAction::create(KStandardAction::Redo, m_document, SLOT(redo()), menu);
-    connect(m_document, &Okular::Document::canUndoChanged, kundo, &QAction::setEnabled);
-    connect(m_document, &Okular::Document::canRedoChanged, kredo, &QAction::setEnabled);
-    kundo->setEnabled(m_document->canUndo());
-    kredo->setEnabled(m_document->canRedo());
-
-    QAction *oldUndo, *oldRedo;
-    oldUndo = actionList[UndoAct];
-    oldRedo = actionList[RedoAct];
-
-    menu->insertAction(oldUndo, kundo);
-    menu->insertAction(oldRedo, kredo);
-
-    menu->removeAction(oldUndo);
-    menu->removeAction(oldRedo);
-}
-
-void AnnotWindow::slotOptionBtn()
-{
-    // TODO: call context menu in pageview
-    // Q_EMIT sig...
-}
-
-void AnnotWindow::slotsaveWindowText()
-{
-    const QString contents = textEdit->toPlainText();
-    const int cursorPos = textEdit->textCursor().position();
-    if (contents != m_annot->contents()) {
-        m_document->editPageAnnotationContents(m_page, m_annot, contents, cursorPos, m_prevCursorPos, m_prevAnchorPos);
-        Q_EMIT containsLatex(GuiUtils::LatexRenderer::mightContainLatex(textEdit->toPlainText()));
+    if (canEdit) {
+        QMenu *colorMenu = menu.addMenu(i18n("Change Color"));
+        const QList<QColor> colors = HighlightToolbarWidget::presetColors();
+        for (const QColor &c : colors) {
+            QAction *colorAct = colorMenu->addAction(createColorSwatchIcon(c), c.name());
+            connect(colorAct, &QAction::triggered, this, [this, c]() { Q_EMIT changeColorRequested(m_annot, m_page, c); });
+        }
     }
-    m_prevCursorPos = cursorPos;
-    m_prevAnchorPos = textEdit->textCursor().anchor();
+
+    QAction *copyAct = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Comment Text"));
+    copyAct->setEnabled(!textEdit->toPlainText().isEmpty());
+    connect(copyAct, &QAction::triggered, this, [this]() { QApplication::clipboard()->setText(textEdit->toPlainText(), QClipboard::Clipboard); });
+
+    QAction *propsAct = menu.addAction(QIcon::fromTheme(QStringLiteral("configure")), i18n("Properties…"));
+    connect(propsAct, &QAction::triggered, this, [this]() { Q_EMIT propertiesRequested(m_annot, m_page); });
+
+    menu.addSeparator();
+
+    QAction *deleteAct = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-delete"), QIcon::fromTheme(QStringLiteral("list-remove"))), i18n("Delete"));
+    deleteAct->setEnabled(m_document->isAllowed(Okular::AllowNotes) && m_document->canRemovePageAnnotation(m_annot));
+    connect(deleteAct, &QAction::triggered, this, [this]() {
+        if (m_annot) {
+            Okular::Annotation *annotToDelete = m_annot;
+            const int page = m_page;
+            m_closing = true;
+            m_annot = nullptr;
+            Q_EMIT deleteAnnotationRequested(annotToDelete, page);
+        }
+    });
+
+    menu.exec(QCursor::pos());
+}
+
+void AnnotWindow::slotTextChanged()
+{
+    Q_EMIT containsLatex(GuiUtils::LatexRenderer::mightContainLatex(textEdit->toPlainText()));
+    updateButtonStates();
 }
 
 void AnnotWindow::renderLatex(bool render)
 {
     if (render) {
         textEdit->setReadOnly(true);
-        disconnect(textEdit, &KTextEdit::textChanged, this, &AnnotWindow::slotsaveWindowText);
-        disconnect(textEdit, &KTextEdit::cursorPositionChanged, this, &AnnotWindow::slotsaveWindowText);
+        disconnect(textEdit, &KTextEdit::textChanged, this, &AnnotWindow::slotTextChanged);
         textEdit->setAcceptRichText(true);
-        QString contents = m_annot->contents();
+        QString contents = textEdit->toPlainText();
         contents = Qt::convertFromPlainText(contents);
         QColor fontColor = textEdit->textColor();
         int fontSize = textEdit->fontPointSize();
@@ -585,10 +698,9 @@ void AnnotWindow::renderLatex(bool render)
         }
     } else {
         textEdit->setAcceptRichText(false);
-        textEdit->setPlainText(m_annot->contents());
-        connect(textEdit, &KTextEdit::textChanged, this, &AnnotWindow::slotsaveWindowText);
-        connect(textEdit, &KTextEdit::cursorPositionChanged, this, &AnnotWindow::slotsaveWindowText);
-        textEdit->setReadOnly(false);
+        textEdit->setPlainText(m_annot ? m_annot->contents() : QString());
+        connect(textEdit, &KTextEdit::textChanged, this, &AnnotWindow::slotTextChanged);
+        textEdit->setReadOnly(!m_annot || !m_document->canModifyPageAnnotation(m_annot));
     }
 }
 
@@ -598,15 +710,92 @@ void AnnotWindow::slotHandleContentsChangedByUndoRedo(Okular::Annotation *annot,
         return;
     }
 
-    textEdit->setPlainText(contents);
+    {
+        const QSignalBlocker blocker(textEdit);
+        textEdit->setPlainText(contents);
+    }
+    m_initialContents = contents;
     QTextCursor c = textEdit->textCursor();
-    c.setPosition(anchorPos);
-    c.setPosition(cursorPos, QTextCursor::KeepAnchor);
-    m_prevCursorPos = cursorPos;
-    m_prevAnchorPos = anchorPos;
+    c.setPosition(qBound(0, anchorPos, contents.size()));
+    c.setPosition(qBound(0, cursorPos, contents.size()), QTextCursor::KeepAnchor);
     textEdit->setTextCursor(c);
     textEdit->setFocus();
-    Q_EMIT containsLatex(GuiUtils::LatexRenderer::mightContainLatex(m_annot->contents()));
+    Q_EMIT containsLatex(GuiUtils::LatexRenderer::mightContainLatex(contents));
+    updateButtonStates();
+}
+
+void AnnotWindow::updateThemeStyle()
+{
+    if (m_updatingStyle) {
+        return;
+    }
+    m_updatingStyle = true;
+    const QPalette pal = palette();
+    const QString bg = pal.color(QPalette::Base).name();
+    const QString border = pal.color(QPalette::Mid).name();
+    const QString textCol = pal.color(QPalette::Text).name();
+    const QString accent = pal.color(QPalette::Highlight).name();
+    const QString accentText = pal.color(QPalette::HighlightedText).name();
+    const QString disabledBg = pal.color(QPalette::Button).name();
+    const QString disabledText = pal.color(QPalette::Disabled, QPalette::ButtonText).name();
+    const QString barColor = m_color.isValid() ? m_color.name() : QStringLiteral("#fff275");
+
+    setStyleSheet(QStringLiteral(
+        "AnnotWindow {"
+        "  background-color: %1;"
+        "  border: 1px solid %2;"
+        "  border-radius: 8px;"
+        "}"
+        "AnnotWindow KTextEdit {"
+        "  background-color: %1;"
+        "  color: %3;"
+        "  border: 1px solid %2;"
+        "  border-radius: 4px;"
+        "  padding: 4px;"
+        "}"
+        "AnnotWindow KTextEdit:focus {"
+        "  border: 1px solid %4;"
+        "}"
+        "AnnotWindow QPushButton#AnnotWindowPostBtn {"
+        "  background-color: %4;"
+        "  color: %5;"
+        "  border: none;"
+        "  border-radius: 4px;"
+        "  padding: 4px 12px;"
+        "  font-weight: bold;"
+        "}"
+        "AnnotWindow QPushButton#AnnotWindowPostBtn:disabled {"
+        "  background-color: %6;"
+        "  color: %7;"
+        "}"
+        "AnnotWindow QPushButton#AnnotWindowCancelBtn {"
+        "  color: %3;"
+        "  border: none;"
+        "  border-radius: 4px;"
+        "  padding: 4px 8px;"
+        "}")
+                      .arg(bg, border, textCol, accent, accentText, disabledBg, disabledText));
+
+    if (m_accentBar) {
+        m_accentBar->setStyleSheet(QStringLiteral("background-color: %1; border-top-left-radius: 7px; border-top-right-radius: 7px;").arg(barColor));
+    }
+    m_updatingStyle = false;
+}
+
+void AnnotWindow::updateButtonStates()
+{
+    if (!m_postBtn) {
+        return;
+    }
+
+    const QString current = textEdit->toPlainText();
+    if (isNewComment()) {
+        m_postBtn->setText(i18n("Post"));
+        m_postBtn->setEnabled(!current.trimmed().isEmpty());
+    } else {
+        m_postBtn->setText(m_initialContents.isEmpty() ? i18n("Post") : i18n("Save"));
+        m_postBtn->setEnabled(current != m_initialContents);
+    }
 }
 
 #include "annotwindow.moc"

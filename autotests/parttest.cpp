@@ -126,6 +126,8 @@ private Q_SLOTS:
     void testZoomInFacingPages();
     void testLinkWithCrop();
     void testFieldFormatting();
+    void testSelectionPopupAndCommentFlow();
+    void testSmartBrowseSelectionAndHighlightToolbar();
 
 private:
     void simulateMouseSelection(double startX, double startY, double endX, double endY, QWidget *target);
@@ -2067,16 +2069,17 @@ void PartTest::testAnnotWindow()
     QTest::mouseMove(part.m_pageView->viewport(), QPoint(width * annot1pt.x, height * annot1pt.y));
     QTest::mouseDClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(width * annot1pt.x, height * annot1pt.y));
     QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 1);
-    // Verify that the window is visible
+    // Verify that the window is visible and anchored near annot1
     QFrame *win1 = part.m_pageView->findChild<QFrame *>(QStringLiteral("AnnotWindow"));
     QVERIFY(!win1->visibleRegion().isEmpty());
+    QVERIFY(part.m_pageView->viewport()->rect().contains(win1->geometry()));
 
     // Double click the second annotation to open its window (move mouse for visual feedback)
     const NormalizedPoint annot2pt = annot2->boundingRectangle().center();
     QTest::mouseMove(part.m_pageView->viewport(), QPoint(width * annot2pt.x, height * annot2pt.y));
     QTest::mouseDClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(width * annot2pt.x, height * annot2pt.y));
     QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 2);
-    // Verify that the first window is hidden covered by the second, which is visible
+    // Verify that both windows are visible and anchored at distinct positions
     QList<QFrame *> lstWin = part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow"));
     QFrame *win2;
     if (lstWin[0] == win1) {
@@ -2084,30 +2087,29 @@ void PartTest::testAnnotWindow()
     } else {
         win2 = lstWin[0];
     }
-    QVERIFY(win1->visibleRegion().isEmpty());
+    QVERIFY(!win1->visibleRegion().isEmpty());
     QVERIFY(!win2->visibleRegion().isEmpty());
+    QVERIFY(win1->pos() != win2->pos());
 
-    // Double click the first annotation to raise its window (move mouse for visual feedback)
+    // Overlap win1 behind win2, then double-click annot1 to raise win1 on top
+    win2->raise();
+    win1->move(win2->pos());
+    const QPoint overlapPt = win2->geometry().center();
+    QVERIFY(win2 == part.m_pageView->childAt(overlapPt) || win2->isAncestorOf(part.m_pageView->childAt(overlapPt)));
     QTest::mouseMove(part.m_pageView->viewport(), QPoint(width * annot1pt.x, height * annot1pt.y));
     QTest::mouseDClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(width * annot1pt.x, height * annot1pt.y));
-    // Verify that the second window is hidden covered by the first, which is visible
-    QVERIFY(!win1->visibleRegion().isEmpty());
-    QVERIFY(win2->visibleRegion().isEmpty());
+    QTRY_VERIFY(win1 == part.m_pageView->childAt(overlapPt) || win1->isAncestorOf(part.m_pageView->childAt(overlapPt)));
 
     // Move annotation window 1 to partially show annotation window 2
     win1->move(QPoint(win2->pos().x(), win2->pos().y() + 50));
-    // Verify that both windows are partially visible
-    QVERIFY(!win1->visibleRegion().isEmpty());
-    QVERIFY(!win2->visibleRegion().isEmpty());
+    QVERIFY(win1->isVisible());
+    QVERIFY(win2->isVisible());
 
-    // Click the second annotation window to raise it (move mouse for visual feedback)
-    auto widget = win2->window()->childAt(win2->mapTo(win2->window(), QPoint(10, 10)));
-    QTest::mouseMove(win2->window(), win2->mapTo(win2->window(), QPoint(10, 10)));
-    QTest::mouseClick(widget, Qt::LeftButton, Qt::NoModifier, widget->mapFrom(win2, QPoint(10, 10)));
-    QCOMPARE(win1->visibleRegion().boundingRect().size().width(), 300);
-    QCOMPARE(win1->visibleRegion().boundingRect().size().height(), 50);
-    QCOMPARE(win2->visibleRegion().boundingRect().size().width(), 300);
-    QCOMPARE(win2->visibleRegion().boundingRect().size().height(), 300);
+    // Click the second annotation window to raise it
+    auto widget = win2->window()->childAt(win2->mapTo(win2->window(), QPoint(15, 15)));
+    QTest::mouseMove(win2->window(), win2->mapTo(win2->window(), QPoint(15, 15)));
+    QTest::mouseClick(widget, Qt::LeftButton, Qt::NoModifier, widget->mapFrom(win2, QPoint(15, 15)));
+    QTRY_VERIFY(win2 == part.m_pageView->childAt(overlapPt) || win2->isAncestorOf(part.m_pageView->childAt(overlapPt)));
 }
 
 // Helper for testAdditionalActionTriggers
@@ -2650,8 +2652,8 @@ void PartTest::testLinkWithCrop()
     // So move the mouse
     QTest::mouseMove(part.m_pageView->viewport(), QPoint(width * 0.1, width * 0.1));
 
-    // The cursor should be normal again
-    QTRY_COMPARE(part.m_pageView->cursor().shape(), Qt::CursorShape(Qt::OpenHandCursor));
+    // The cursor should be back to Browse mode (OpenHand over whitespace, IBeam over text)
+    QTRY_VERIFY(part.m_pageView->cursor().shape() == Qt::OpenHandCursor || part.m_pageView->cursor().shape() == Qt::IBeamCursor);
 
     // Click a link
     const QPoint click(width * 0.2, height * 0.2);
@@ -2782,6 +2784,164 @@ void PartTest::testFieldFormatting()
     QCOMPARE(ff_de->text(), QStringLiteral("1123234,567"));
     QCOMPARE(sumCurrencyWidget->text(), QStringLiteral("1.124.469,13€"));
     QCOMPARE(ff_sum->text(), QStringLiteral("1124469.1340000000782310962677002"));
+}
+
+void PartTest::testSelectionPopupAndCommentFlow()
+{
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTimer *delayResizeEventTimer = part.m_pageView->findChildren<QTimer *>(QStringLiteral("delayResizeEventTimer")).at(0);
+    if (delayResizeEventTimer->isActive()) {
+        QTest::qWait(delayResizeEventTimer->interval() * 2);
+    }
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+
+    const int width = part.m_pageView->horizontalScrollBar()->maximum() + part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->verticalScrollBar()->maximum() + part.m_pageView->viewport()->height();
+
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseTextSelect"));
+
+    const int mouseY = height * 0.052;
+    const int mouseStartX = width * 0.12;
+    const int mouseEndX = width * 0.7;
+    simulateMouseSelection(mouseStartX, mouseY, mouseEndX, mouseY, part.m_pageView->viewport());
+
+    QFrame *selPopup = part.m_pageView->findChild<QFrame *>(QStringLiteral("SelectionPopupWidget"));
+    QVERIFY(selPopup);
+    QTRY_VERIFY(selPopup->isVisible());
+
+    QToolButton *commentBtn = selPopup->findChild<QToolButton *>(QStringLiteral("SelectionPopupCommentBtn"));
+    QVERIFY(commentBtn);
+    QTest::mouseClick(commentBtn, Qt::LeftButton);
+
+    // Highlight should be created with empty contents, popup hidden, AnnotWindow opened
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *hl = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(hl);
+    QVERIFY(hl->contents().isEmpty());
+    QVERIFY(!selPopup->isVisible());
+
+    QFrame *win = part.m_pageView->findChild<QFrame *>(QStringLiteral("AnnotWindow"));
+    QVERIFY(win);
+    QTRY_VERIFY(win->isVisible());
+
+    QTextEdit *editor = win->findChild<QTextEdit *>();
+    QVERIFY(editor);
+    editor->setPlainText(QStringLiteral("Great paper insight"));
+
+    QPushButton *postBtn = win->findChild<QPushButton *>(QStringLiteral("AnnotWindowPostBtn"));
+    QVERIFY(postBtn);
+    QVERIFY(postBtn->isEnabled());
+    QTest::mouseClick(postBtn, Qt::LeftButton);
+
+    QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 0);
+    QCOMPARE(hl->contents(), QStringLiteral("Great paper insight"));
+    QVERIFY(hl->modificationDate().isValid());
+
+    // Now test Cancel discarding a newly created comment highlight
+    simulateMouseSelection(mouseStartX, mouseY, mouseEndX, mouseY, part.m_pageView->viewport());
+    QTRY_VERIFY(selPopup->isVisible());
+    QTest::mouseClick(commentBtn, Qt::LeftButton);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 2);
+
+    QFrame *win2 = part.m_pageView->findChild<QFrame *>(QStringLiteral("AnnotWindow"));
+    QVERIFY(win2);
+    QPushButton *cancelBtn = win2->findChild<QPushButton *>(QStringLiteral("AnnotWindowCancelBtn"));
+    QVERIFY(cancelBtn);
+    QTest::mouseClick(cancelBtn, Qt::LeftButton);
+
+    QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 0);
+    QCOMPARE(part.m_document->page(0)->annotations().size(), 1);
+
+    // Click the comment badge at the top-left corner of the posted highlight to reopen AnnotWindow
+    const Okular::NormalizedRect hlRect = hl->transformedBoundingRectangle();
+    const double page0Height = mouseY / ((hlRect.top + hlRect.bottom) * 0.5);
+    const QPoint badgeClick(qMax(4, qRound(width * hlRect.left) - 4), qMax(4, qRound(page0Height * hlRect.top) - 4));
+    QTest::mouseMove(part.m_pageView->viewport(), badgeClick);
+    QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, badgeClick);
+    QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 1);
+    QFrame *reopenedWin = part.m_pageView->findChild<QFrame *>(QStringLiteral("AnnotWindow"));
+    QVERIFY(reopenedWin);
+    QCOMPARE(reopenedWin->findChild<QTextEdit *>()->toPlainText(), QStringLiteral("Great paper insight"));
+}
+
+void PartTest::testSmartBrowseSelectionAndHighlightToolbar()
+{
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTimer *delayResizeEventTimer = part.m_pageView->findChildren<QTimer *>(QStringLiteral("delayResizeEventTimer")).at(0);
+    if (delayResizeEventTimer->isActive()) {
+        QTest::qWait(delayResizeEventTimer->interval() * 2);
+    }
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+
+    const int width = part.m_pageView->horizontalScrollBar()->maximum() + part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->verticalScrollBar()->maximum() + part.m_pageView->viewport()->height();
+
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseNormal"));
+
+    const int mouseY = height * 0.052;
+    const int mouseStartX = width * 0.22;
+    const int mouseEndX = width * 0.7;
+    simulateMouseSelection(mouseStartX, mouseY, mouseEndX, mouseY, part.m_pageView->viewport());
+
+    QApplication::clipboard()->clear();
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "copyTextSelection", Q_ARG(PageView::TextCopyMode, PageView::TextCopyMode::AsProvided)));
+    QVERIFY(!QApplication::clipboard()->text().isEmpty());
+
+    QFrame *selPopup = part.m_pageView->findChild<QFrame *>(QStringLiteral("SelectionPopupWidget"));
+    QVERIFY(selPopup);
+    QTRY_VERIFY(selPopup->isVisible());
+
+    QToolButton *hlBtn = selPopup->findChild<QToolButton *>(QStringLiteral("SelectionPopupHighlightBtn"));
+    QVERIFY(hlBtn);
+    QTest::mouseClick(hlBtn, Qt::LeftButton);
+
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *hl = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(hl);
+    QVERIFY(hl->contents().isEmpty());
+    QCOMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 0);
+
+    // Single-click the highlight in Browse mode -> mini toolbar appears
+    const Okular::NormalizedRect hlRect = hl->transformedBoundingRectangle();
+    const QPoint hlClick(qRound(width * ((hlRect.left + hlRect.right) * 0.5)), mouseY);
+    QTest::mouseMove(part.m_pageView->viewport(), hlClick);
+    QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, hlClick);
+
+    QFrame *hlToolbar = part.m_pageView->findChild<QFrame *>(QStringLiteral("HighlightToolbarWidget"));
+    QVERIFY(hlToolbar);
+    QTRY_VERIFY(hlToolbar->isVisible());
+
+    QToolButton *cyanSwatch = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightColorSwatch_2"));
+    QVERIFY(cyanSwatch);
+    QTest::mouseClick(cyanSwatch, Qt::LeftButton);
+    QCOMPARE(hl->style().color(), QColor(0x9b, 0xe8, 0xff));
+
+    QToolButton *deleteBtn = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightToolbarDeleteBtn"));
+    QVERIFY(deleteBtn);
+    QTest::mouseClick(deleteBtn, Qt::LeftButton);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 0);
+
+    // Undo restores the highlight
+    part.m_document->undo();
+    QCOMPARE(part.m_document->page(0)->annotations().size(), 1);
 }
 
 } // namespace Okular

@@ -19,6 +19,7 @@
 #define _OKULAR_PAGEVIEW_H_
 
 #include "config-okular.h"
+#include "core/annotations.h"
 #include "core/area.h"
 #include "core/document.h"
 #include "core/observer.h"
@@ -33,6 +34,9 @@ class QMenu;
 class QMimeData;
 class KActionCollection;
 class AnnotationPopup;
+class AnnotWindow;
+class HighlightToolbarWidget;
+class SelectionPopupWidget;
 
 namespace Okular
 {
@@ -233,6 +237,22 @@ private:
     void textSelectionClear();
     // updates cursor
     void updateCursor(const QPoint p);
+
+    // annotation overlays, comment badges, and smart selection helpers
+    void openAnnotationWindowInternal(Okular::Annotation *annotation, int pageNumber, bool isNewComment);
+    void positionAnnotationWindow(AnnotWindow *aw);
+    void repositionFloatingOverlays();
+    QRect annotationViewportRect(const PageViewItem *item, const Okular::Annotation *annotation) const;
+    QRect commentBadgeRect(const PageViewItem *item, const Okular::HighlightAnnotation *ha) const;
+    void drawCommentBadgesAndActiveFrames(QPainter *painter, const QRect &contentsRect) const;
+    QPair<Okular::Annotation *, int> commentBadgeAt(const QPoint &contentPos) const;
+    QPair<Okular::HighlightAnnotation *, int> highlightAnnotationAt(PageViewItem *item, const QPoint &contentPos) const;
+    bool isPointOverText(const PageViewItem *item, const QPoint &contentPos) const;
+    bool selectWordAt(const PageViewItem *pageItem, const QPoint &eventPos);
+    bool selectLineAt(const PageViewItem *pageItem, const QPoint &eventPos);
+    void showSelectionPopup();
+    void createAnnotationsFromTextSelection(Okular::HighlightAnnotation::HighlightType type, bool openComment);
+    void changeAnnotationColor(Okular::Annotation *annot, int pageNumber, const QColor &color);
 
     void moveMagnifier(const QPoint p);
     void updateMagnifier(const QPoint p);

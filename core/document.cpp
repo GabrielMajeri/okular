@@ -1182,6 +1182,7 @@ void DocumentPrivate::performSetAnnotationContents(const QString &newContents, A
 
     // Set contents
     annot->setContents(newContents);
+    annot->setModificationDate(QDateTime::currentDateTime());
 
     // Tell the document the annotation has been modified
     performModifyPageAnnotation(pageNumber, annot, appearanceChanged);

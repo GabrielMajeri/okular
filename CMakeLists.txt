@@ -509,6 +509,8 @@ if(BUILD_DESKTOP)
     part/actionbar.cpp
     part/annotationactionhandler.cpp
     part/annotwindow.cpp
+    part/highlighttoolbar.cpp
+    part/selectionpopup.cpp
     part/annotationmodel.cpp
     part/annotationpopup.cpp
     part/annotationpropertiesdialog.cpp

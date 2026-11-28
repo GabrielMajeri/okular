@@ -731,6 +731,9 @@ void PopplerAnnotationProxy::notifyModification(const Okular::Annotation *okl_an
 
     ppl_ann->setAuthor(okl_ann->author());
     ppl_ann->setContents(okl_ann->contents());
+    if (okl_ann->modificationDate().isValid()) {
+        ppl_ann->setModificationDate(okl_ann->modificationDate());
+    }
 
     ppl_ann->setStyle(okularToPoppler(okl_ann->style()));
 

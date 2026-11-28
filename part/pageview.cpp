@@ -36,6 +36,7 @@
 #include <QMimeDatabase>
 #include <QNativeGestureEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
@@ -69,7 +70,10 @@
 
 // local includes
 #include "annotationpopup.h"
+#include "annotationpropertiesdialog.h"
 #include "annotwindow.h"
+#include "highlighttoolbar.h"
+#include "selectionpopup.h"
 #include "colormodemenu.h"
 #include "core/annotations.h"
 #include "core/signatureutils.h"
@@ -332,10 +336,12 @@ public:
     QRect mouseSelectionRect;
     QColor mouseSelectionColor;
     bool mouseTextSelecting = false;
+    bool browseTextSelectPending = false;
     QSet<int> pagesWithTextSelection;
     bool mouseOnRect = false;
     int mouseMode = 0;
     MouseAnnotation *mouseAnnotation = nullptr;
+    QPair<Okular::Annotation *, int> pressedCommentBadge = {nullptr, -1};
 
     // table selection
     QList<double> tableSelectionCols;
@@ -362,6 +368,9 @@ public:
     PageViewAnnotator *annotator = nullptr;
     // text annotation dialogs list
     QSet<AnnotWindow *> m_annowindows;
+    SelectionPopupWidget *selectionPopup = nullptr;
+    HighlightToolbarWidget *highlightToolbar = nullptr;
+    QColor lastHighlightColor = QColor(0xff, 0xf2, 0x75);
     // other stuff
     QTimer *delayResizeEventTimer = nullptr;
     bool dirtyLayout = false;
@@ -660,6 +669,34 @@ PageView::PageView(QWidget *parent, Okular::Document *document)
     d->magnifierView->hide();
     d->magnifierView->setGeometry(0, 0, 351, 201); // TODO: more dynamic?
 
+    d->selectionPopup = new SelectionPopupWidget(this);
+    connect(d->selectionPopup, &SelectionPopupWidget::addCommentRequested, this, [this]() { createAnnotationsFromTextSelection(Okular::HighlightAnnotation::Highlight, true); });
+    connect(d->selectionPopup, &SelectionPopupWidget::addMarkupRequested, this, [this](Okular::HighlightAnnotation::HighlightType type) { createAnnotationsFromTextSelection(type, false); });
+    connect(d->selectionPopup, &SelectionPopupWidget::copyRequested, this, [this](bool withoutLineBreaks) {
+        copyTextSelection(withoutLineBreaks ? TextCopyMode::WithoutLineBreaks : TextCopyMode::AsProvided);
+        d->selectionPopup->hide();
+    });
+
+    d->highlightToolbar = new HighlightToolbarWidget(this);
+    connect(d->highlightToolbar, &HighlightToolbarWidget::commentRequested, this, [this](Okular::Annotation *annot, int pageNumber) {
+        d->highlightToolbar->clear();
+        openAnnotationWindowInternal(annot, pageNumber, false);
+    });
+    connect(d->highlightToolbar, &HighlightToolbarWidget::colorSelected, this, [this](Okular::Annotation *annot, int pageNumber, const QColor &color) {
+        changeAnnotationColor(annot, pageNumber, color);
+        if (d->highlightToolbar->annotation() == annot) {
+            const PageViewItem *item = d->items.value(pageNumber);
+            if (item) {
+                d->highlightToolbar->showForAnnotation(annot, pageNumber, annotationViewportRect(item, annot), viewport()->rect(), d->document->canModifyPageAnnotation(annot), d->document->isAllowed(Okular::AllowNotes) && d->document->canRemovePageAnnotation(annot));
+            }
+        }
+    });
+    connect(d->highlightToolbar, &HighlightToolbarWidget::deleteRequested, this, [this](Okular::Annotation *annot, int pageNumber) {
+        d->highlightToolbar->clear();
+        d->document->removePageAnnotation(pageNumber, annot);
+        viewport()->update();
+    });
+
     connect(document, &Okular::Document::processMovieAction, this, &PageView::slotProcessMovieAction);
     connect(document, &Okular::Document::processRenditionAction, this, &PageView::slotProcessRenditionAction);
 
@@ -686,6 +723,8 @@ PageView::~PageView()
     qDeleteAll(annowindows);
 
     // delete all widgets
+    delete d->selectionPopup;
+    delete d->highlightToolbar;
     delete d->linkPreviewWidget;
     qDeleteAll(d->items);
     delete d->formsWidgetController;
@@ -1067,8 +1106,17 @@ void PageView::fitPageWidth(int page)
 
 void PageView::openAnnotationWindow(Okular::Annotation *annotation, int pageNumber)
 {
+    openAnnotationWindowInternal(annotation, pageNumber, false);
+}
+
+void PageView::openAnnotationWindowInternal(Okular::Annotation *annotation, int pageNumber, bool isNewComment)
+{
     if (!annotation) {
         return;
+    }
+
+    if (d->highlightToolbar && d->highlightToolbar->isVisible()) {
+        d->highlightToolbar->clear();
     }
 
     // find the annot window
@@ -1081,21 +1129,495 @@ void PageView::openAnnotationWindow(Okular::Annotation *annotation, int pageNumb
     }
 
     if (existWindow == nullptr) {
-        existWindow = new AnnotWindow(this, annotation, d->document, pageNumber);
+        existWindow = new AnnotWindow(this, annotation, d->document, pageNumber, isNewComment);
         connect(existWindow, &QObject::destroyed, this, &PageView::slotAnnotationWindowDestroyed);
+        connect(existWindow, &AnnotWindow::deleteAnnotationRequested, this, [this](Okular::Annotation *annot, int page) {
+            if (annot) {
+                d->document->removePageAnnotation(page, annot);
+            }
+        });
+        connect(existWindow, &AnnotWindow::changeColorRequested, this, &PageView::changeAnnotationColor);
+        connect(existWindow, &AnnotWindow::propertiesRequested, this, [this](Okular::Annotation *annot, int page) {
+            if (annot && page != -1) {
+                AnnotsPropertiesDialog propdialog(this, d->document, page, annot);
+                propdialog.exec();
+            }
+        });
 
         d->m_annowindows << existWindow;
+        positionAnnotationWindow(existWindow);
     } else {
+        if (!existWindow->isVisible()) {
+            positionAnnotationWindow(existWindow);
+        }
         existWindow->raise();
         existWindow->findChild<KTextEdit *>()->setFocus();
     }
 
     existWindow->show();
+    viewport()->update();
 }
 
 void PageView::slotAnnotationWindowDestroyed(QObject *window)
 {
     d->m_annowindows.remove(static_cast<AnnotWindow *>(window));
+    if (viewport()) {
+        viewport()->update();
+    }
+}
+
+QRect PageView::annotationViewportRect(const PageViewItem *item, const Okular::Annotation *annotation) const
+{
+    if (!item || !annotation) {
+        return QRect();
+    }
+    QRect r = Okular::AnnotationUtils::annotationGeometry(annotation, item->uncroppedWidth(), item->uncroppedHeight());
+    r.translate(item->uncroppedGeometry().topLeft());
+    r.translate(-contentAreaPosition());
+    return r;
+}
+
+void PageView::positionAnnotationWindow(AnnotWindow *aw)
+{
+    if (!aw) {
+        return;
+    }
+
+    const PageViewItem *item = d->items.value(aw->pageNumber());
+    const Okular::Annotation *annot = aw->annotation();
+    if (!item || !item->isVisible() || !annot) {
+        aw->hide();
+        return;
+    }
+
+    const QRect annotVpRect = annotationViewportRect(item, annot);
+    const QRect vpRect = viewport()->rect();
+    if (!annotVpRect.intersects(vpRect)) {
+        aw->hide();
+        return;
+    }
+
+    if (aw->isUserMoved()) {
+        if (!aw->isVisible()) {
+            aw->show();
+        }
+        return;
+    }
+
+    const QSize sz = aw->size();
+    constexpr int kMargin = 8;
+    constexpr int kGap = 10;
+
+    int x = annotVpRect.right() + kGap;
+    int y = annotVpRect.top() - 4;
+    if (x + sz.width() > vpRect.right() - kMargin) {
+        const int leftX = annotVpRect.left() - sz.width() - kGap;
+        if (leftX >= vpRect.left() + kMargin) {
+            x = leftX;
+        } else {
+            x = annotVpRect.left();
+            const int belowY = annotVpRect.bottom() + kGap;
+            if (belowY + sz.height() <= vpRect.bottom() - kMargin) {
+                y = belowY;
+            } else {
+                y = annotVpRect.top() - sz.height() - kGap;
+            }
+        }
+    }
+
+    const int minX = vpRect.left() + kMargin;
+    const int maxX = qMax(minX, vpRect.right() - sz.width() - kMargin);
+    const int minY = vpRect.top() + kMargin;
+    const int maxY = qMax(minY, vpRect.bottom() - sz.height() - kMargin);
+
+    aw->move(qBound(minX, x, maxX), qBound(minY, y, maxY));
+    if (!aw->isVisible()) {
+        aw->show();
+    }
+}
+
+void PageView::repositionFloatingOverlays()
+{
+    if (d->selectionPopup && d->selectionPopup->isVisible()) {
+        d->selectionPopup->hide();
+    }
+
+    for (AnnotWindow *aw : std::as_const(d->m_annowindows)) {
+        positionAnnotationWindow(aw);
+    }
+
+    if (d->highlightToolbar && d->highlightToolbar->annotation()) {
+        const PageViewItem *item = d->items.value(d->highlightToolbar->pageNumber());
+        if (item && item->isVisible()) {
+            d->highlightToolbar->reposition(annotationViewportRect(item, d->highlightToolbar->annotation()), viewport()->rect());
+        } else {
+            d->highlightToolbar->hide();
+        }
+    }
+}
+
+QRect PageView::commentBadgeRect(const PageViewItem *item, const Okular::HighlightAnnotation *ha) const
+{
+    if (!item || !ha) {
+        return QRect();
+    }
+
+    double minX = 0.0;
+    double minY = 0.0;
+    const QList<Okular::HighlightAnnotation::Quad> &quads = ha->highlightQuads();
+    if (!quads.isEmpty()) {
+        const Okular::HighlightAnnotation::Quad &firstQuad = quads.first();
+        minX = firstQuad.transformedPoint(0).x;
+        minY = firstQuad.transformedPoint(0).y;
+        for (int i = 1; i < 4; ++i) {
+            const Okular::NormalizedPoint pt = firstQuad.transformedPoint(i);
+            minX = qMin(minX, pt.x);
+            minY = qMin(minY, pt.y);
+        }
+    } else {
+        const Okular::NormalizedRect br = ha->transformedBoundingRectangle();
+        minX = br.left;
+        minY = br.top;
+    }
+
+    const QRect &uncropped = item->uncroppedGeometry();
+    const int px = uncropped.left() + qRound(minX * item->uncroppedWidth());
+    const int py = uncropped.top() + qRound(minY * item->uncroppedHeight());
+
+    constexpr int kBadgeSize = 14;
+    const int x = qMax(uncropped.left() + 2, px - 10);
+    const int y = qMax(uncropped.top() + 2, py - 10);
+    return QRect(x, y, kBadgeSize, kBadgeSize);
+}
+
+void PageView::drawCommentBadgesAndActiveFrames(QPainter *painter, const QRect &contentsRect) const
+{
+    QSet<const Okular::Annotation *> activeAnnots;
+    for (const AnnotWindow *aw : std::as_const(d->m_annowindows)) {
+        if (aw->annotation()) {
+            activeAnnots.insert(aw->annotation());
+        }
+    }
+    if (d->highlightToolbar && d->highlightToolbar->isVisible() && d->highlightToolbar->annotation()) {
+        activeAnnots.insert(d->highlightToolbar->annotation());
+    }
+
+    const QColor activeOutlineColor = palette().color(QPalette::Highlight);
+
+    for (const PageViewItem *item : std::as_const(d->visibleItems)) {
+        if (!item->isVisible()) {
+            continue;
+        }
+        const QList<Okular::Annotation *> &annots = item->page()->annotations();
+        for (const Okular::Annotation *ann : annots) {
+            if (!ann || (ann->flags() & Okular::Annotation::Hidden) || ann->subType() != Okular::Annotation::AHighlight) {
+                continue;
+            }
+            const auto *ha = static_cast<const Okular::HighlightAnnotation *>(ann);
+
+            if (!ha->contents().trimmed().isEmpty()) {
+                const QRect badge = commentBadgeRect(item, ha);
+                if (badge.intersects(contentsRect)) {
+                    QColor fillColor = ha->style().color().isValid() ? ha->style().color() : QColor(0xff, 0xf2, 0x75);
+                    fillColor.setAlpha(255);
+                    const QColor borderColor = fillColor.darker(155);
+
+                    painter->save();
+                    painter->setRenderHint(QPainter::Antialiasing, true);
+
+                    const QRectF bubbleRect(badge.x() + 0.5, badge.y() + 0.5, badge.width() - 1.0, badge.height() - 3.0);
+                    QPainterPath path;
+                    path.addRoundedRect(bubbleRect, 3.0, 3.0);
+
+                    QPolygonF tail;
+                    tail << QPointF(bubbleRect.left() + 4.0, bubbleRect.bottom())
+                         << QPointF(bubbleRect.left() + 2.5, badge.bottom() - 0.5)
+                         << QPointF(bubbleRect.left() + 7.5, bubbleRect.bottom());
+                    QPainterPath tailPath;
+                    tailPath.addPolygon(tail);
+                    path = path.united(tailPath);
+
+                    painter->setPen(QPen(borderColor, 1.1));
+                    painter->setBrush(fillColor);
+                    painter->drawPath(path);
+
+                    // Subtle text lines inside bubble
+                    const QColor lineColor = borderColor.darker(120);
+                    painter->setPen(QPen(lineColor, 1.1, Qt::SolidLine, Qt::RoundCap));
+                    painter->drawLine(QPointF(bubbleRect.left() + 3.0, bubbleRect.top() + 3.8), QPointF(bubbleRect.right() - 3.0, bubbleRect.top() + 3.8));
+                    painter->drawLine(QPointF(bubbleRect.left() + 3.0, bubbleRect.top() + 6.5), QPointF(bubbleRect.right() - 4.5, bubbleRect.top() + 6.5));
+
+                    painter->restore();
+                }
+            }
+
+            if (activeAnnots.contains(ann)) {
+                QRect annotRect = Okular::AnnotationUtils::annotationGeometry(ann, item->uncroppedWidth(), item->uncroppedHeight());
+                annotRect.translate(item->uncroppedGeometry().topLeft());
+                annotRect.adjust(-2, -2, 2, 2);
+                if (annotRect.intersects(contentsRect)) {
+                    painter->save();
+                    painter->setRenderHint(QPainter::Antialiasing, true);
+                    painter->setPen(QPen(activeOutlineColor, 1.75));
+                    painter->setBrush(Qt::NoBrush);
+                    painter->drawRoundedRect(QRectF(annotRect).adjusted(0.5, 0.5, -0.5, -0.5), 3.0, 3.0);
+                    painter->restore();
+                }
+            }
+        }
+    }
+}
+
+QPair<Okular::Annotation *, int> PageView::commentBadgeAt(const QPoint &contentPos) const
+{
+    for (const PageViewItem *item : std::as_const(d->visibleItems)) {
+        if (!item->isVisible()) {
+            continue;
+        }
+        const QList<Okular::Annotation *> &annots = item->page()->annotations();
+        for (Okular::Annotation *ann : annots) {
+            if (!ann || (ann->flags() & Okular::Annotation::Hidden) || ann->subType() != Okular::Annotation::AHighlight) {
+                continue;
+            }
+            const auto *ha = static_cast<const Okular::HighlightAnnotation *>(ann);
+            if (ha->contents().trimmed().isEmpty()) {
+                continue;
+            }
+            if (commentBadgeRect(item, ha).adjusted(-3, -3, 3, 3).contains(contentPos)) {
+                return {ann, item->pageNumber()};
+            }
+        }
+    }
+    return {nullptr, -1};
+}
+
+QPair<Okular::HighlightAnnotation *, int> PageView::highlightAnnotationAt(PageViewItem *item, const QPoint &contentPos) const
+{
+    if (!item) {
+        return {nullptr, -1};
+    }
+    const QRect &itemRect = item->uncroppedGeometry();
+    const double nX = item->absToPageX(contentPos.x());
+    const double nY = item->absToPageY(contentPos.y());
+    const QList<const Okular::ObjectRect *> annotRects = item->page()->objectRects(Okular::ObjectRect::OAnnotation, nX, nY, itemRect.width(), itemRect.height());
+    for (const Okular::ObjectRect *rect : annotRects) {
+        Okular::Annotation *ann = static_cast<const Okular::AnnotationObjectRect *>(rect)->annotation();
+        if (ann && !(ann->flags() & Okular::Annotation::Hidden) && ann->subType() == Okular::Annotation::AHighlight) {
+            return {static_cast<Okular::HighlightAnnotation *>(ann), item->pageNumber()};
+        }
+    }
+    return {nullptr, -1};
+}
+
+bool PageView::isPointOverText(const PageViewItem *item, const QPoint &contentPos) const
+{
+    if (!item || !d->document->supportsSearching()) {
+        return false;
+    }
+    const Okular::Page *page = item->page();
+    if (!page->hasTextPage()) {
+        d->document->requestTextPage(item->pageNumber());
+    }
+    const double nX = item->absToPageX(contentPos.x());
+    const double nY = item->absToPageY(contentPos.y());
+    return page->wordAt(Okular::NormalizedPoint(nX, nY)) != nullptr;
+}
+
+bool PageView::selectWordAt(const PageViewItem *pageItem, const QPoint &eventPos)
+{
+    if (!pageItem || !d->document->supportsSearching()) {
+        return false;
+    }
+    if (!pageItem->page()->hasTextPage()) {
+        d->document->requestTextPage(pageItem->pageNumber());
+    }
+    const double nX = pageItem->absToPageX(eventPos.x());
+    const double nY = pageItem->absToPageY(eventPos.y());
+    textSelectionClear();
+    std::unique_ptr<Okular::RegularAreaRect> wordRect = pageItem->page()->wordAt(Okular::NormalizedPoint(nX, nY));
+    if (!wordRect) {
+        return false;
+    }
+    d->document->setPageTextSelection(pageItem->pageNumber(), std::move(wordRect), palette().color(QPalette::Active, QPalette::Highlight));
+    d->pagesWithTextSelection << pageItem->pageNumber();
+    if (d->document->isAllowed(Okular::AllowCopy)) {
+        const QString text = d->selectedText();
+        if (!text.isEmpty()) {
+            QClipboard *cb = QApplication::clipboard();
+            if (cb->supportsSelection()) {
+                cb->setText(text, QClipboard::Selection);
+            }
+        }
+    }
+    return true;
+}
+
+bool PageView::selectLineAt(const PageViewItem *pageItem, const QPoint &eventPos)
+{
+    if (!pageItem || !d->document->supportsSearching()) {
+        return false;
+    }
+    if (!pageItem->page()->hasTextPage()) {
+        d->document->requestTextPage(pageItem->pageNumber());
+    }
+    const double nX = pageItem->absToPageX(eventPos.x());
+    const double nY = pageItem->absToPageY(eventPos.y());
+    textSelectionClear();
+    std::unique_ptr<Okular::RegularAreaRect> lineRect = pageItem->page()->lineAt(Okular::NormalizedPoint(nX, nY));
+    if (!lineRect) {
+        return false;
+    }
+    d->document->setPageTextSelection(pageItem->pageNumber(), std::move(lineRect), palette().color(QPalette::Active, QPalette::Highlight));
+    d->pagesWithTextSelection << pageItem->pageNumber();
+    if (d->document->isAllowed(Okular::AllowCopy)) {
+        const QString text = d->selectedText();
+        if (!text.isEmpty()) {
+            QClipboard *cb = QApplication::clipboard();
+            if (cb->supportsSelection()) {
+                cb->setText(text, QClipboard::Selection);
+            }
+        }
+    }
+    return true;
+}
+
+void PageView::showSelectionPopup()
+{
+    if (!d->selectionPopup || d->pagesWithTextSelection.isEmpty()) {
+        return;
+    }
+
+    QList<int> pages = d->pagesWithTextSelection.values();
+    std::sort(pages.begin(), pages.end());
+
+    QRect anchorVpRect;
+    for (int i = pages.size() - 1; i >= 0; --i) {
+        const PageViewItem *item = d->items.value(pages.at(i));
+        if (!item || !item->page()->textSelection() || item->page()->textSelection()->isEmpty()) {
+            continue;
+        }
+        const Okular::NormalizedRect &lastRect = item->page()->textSelection()->last();
+        anchorVpRect = lastRect.geometry(item->uncroppedWidth(), item->uncroppedHeight());
+        anchorVpRect.translate(item->uncroppedGeometry().topLeft());
+        anchorVpRect.translate(-contentAreaPosition());
+        break;
+    }
+
+    if (!anchorVpRect.isValid()) {
+        return;
+    }
+
+    const bool allowNotes = d->document->isAllowed(Okular::AllowNotes);
+    const bool allowCopy = d->document->isAllowed(Okular::AllowCopy);
+    d->selectionPopup->popupNear(anchorVpRect, viewport()->rect(), allowNotes, allowCopy);
+}
+
+void PageView::createAnnotationsFromTextSelection(Okular::HighlightAnnotation::HighlightType type, bool openComment)
+{
+    if (!d->document->isAllowed(Okular::AllowNotes) || d->pagesWithTextSelection.isEmpty()) {
+        return;
+    }
+
+    QList<int> pages = d->pagesWithTextSelection.values();
+    std::sort(pages.begin(), pages.end());
+
+    Okular::Annotation *primaryAnnot = nullptr;
+    int primaryPage = -1;
+
+    const QColor annotColor = (type == Okular::HighlightAnnotation::Highlight) ? d->lastHighlightColor : QColor(0xe5, 0x39, 0x35);
+
+    for (const int p : std::as_const(pages)) {
+        const PageViewItem *item = d->items.value(p);
+        if (!item) {
+            continue;
+        }
+        const Okular::RegularAreaRect *sel = item->page()->textSelection();
+        if (!sel || sel->isEmpty()) {
+            continue;
+        }
+
+        const Okular::Rotation rotation = item->page()->rotation();
+        QTransform invRotation;
+        if (rotation != Okular::Rotation0) {
+            QTransform rot;
+            rot.rotate(static_cast<int>(rotation) * 90);
+            switch (rotation) {
+            case Okular::Rotation90:
+                rot.translate(0, -1);
+                break;
+            case Okular::Rotation180:
+                rot.translate(-1, -1);
+                break;
+            case Okular::Rotation270:
+                rot.translate(-1, 0);
+                break;
+            default:
+                break;
+            }
+            invRotation = rot.inverted();
+        }
+
+        auto *ha = new Okular::HighlightAnnotation();
+        ha->setHighlightType(type);
+
+        Okular::NormalizedRect boundingRect;
+        for (const Okular::NormalizedRect &displayRect : std::as_const(*sel)) {
+            Okular::NormalizedRect r = displayRect;
+            if (rotation != Okular::Rotation0) {
+                r.transform(invRotation);
+            }
+            boundingRect = boundingRect.isNull() ? r : (boundingRect | r);
+
+            Okular::HighlightAnnotation::Quad q;
+            q.setCapStart(false);
+            q.setCapEnd(false);
+            q.setFeather(1.0);
+            q.setPoint(Okular::NormalizedPoint(r.left, r.bottom), 0);
+            q.setPoint(Okular::NormalizedPoint(r.right, r.bottom), 1);
+            q.setPoint(Okular::NormalizedPoint(r.right, r.top), 2);
+            q.setPoint(Okular::NormalizedPoint(r.left, r.top), 3);
+            ha->highlightQuads().append(q);
+        }
+
+        ha->setBoundingRectangle(boundingRect);
+        ha->style().setColor(annotColor);
+        ha->style().setOpacity(1.0);
+        ha->setCreationDate(QDateTime::currentDateTime());
+        ha->setModificationDate(QDateTime::currentDateTime());
+        ha->setAuthor(Okular::Settings::identityAuthor());
+
+        d->document->addPageAnnotation(p, ha);
+
+        if (!primaryAnnot) {
+            primaryAnnot = ha;
+            primaryPage = p;
+        }
+    }
+
+    textSelectionClear();
+
+    if (openComment && primaryAnnot) {
+        openAnnotationWindowInternal(primaryAnnot, primaryPage, true);
+    }
+}
+
+void PageView::changeAnnotationColor(Okular::Annotation *annot, int pageNumber, const QColor &color)
+{
+    if (!annot || pageNumber < 0 || !color.isValid() || !d->document->canModifyPageAnnotation(annot)) {
+        return;
+    }
+
+    if (annot->subType() == Okular::Annotation::AHighlight) {
+        const auto *ha = static_cast<const Okular::HighlightAnnotation *>(annot);
+        if (ha->highlightType() == Okular::HighlightAnnotation::Highlight) {
+            d->lastHighlightColor = color;
+        }
+    }
+
+    d->document->prepareToModifyAnnotationProperties(annot);
+    annot->style().setColor(color);
+    annot->setModificationDate(QDateTime::currentDateTime());
+    d->document->modifyPageAnnotationProperties(pageNumber, annot);
 }
 
 void PageView::displayMessage(const QString &message, const QString &details, PageViewMessage::Icon icon, int duration)
@@ -1307,11 +1829,19 @@ void PageView::copyTextSelection(TextCopyMode mode) const
 {
     switch (d->mouseMode) {
     case Okular::Settings::EnumMouseMode::Browse: {
-        if (auto *annotation = d->mouseAnnotation->annotation()) {
-            const QString text = annotation->contents();
-            if (!text.isEmpty()) {
-                QClipboard *cb = QApplication::clipboard();
+        const QString text = d->selectedText();
+        if (!text.isEmpty()) {
+            QClipboard *cb = QApplication::clipboard();
+            if (mode == TextCopyMode::WithoutLineBreaks) {
+                cb->setText(Okular::removeLineBreaks(text), QClipboard::Clipboard);
+            } else {
                 cb->setText(text, QClipboard::Clipboard);
+            }
+        } else if (auto *annotation = d->mouseAnnotation->annotation()) {
+            const QString annotText = annotation->contents();
+            if (!annotText.isEmpty()) {
+                QClipboard *cb = QApplication::clipboard();
+                cb->setText(annotText, QClipboard::Clipboard);
             }
         }
     } break;
@@ -1407,9 +1937,15 @@ void PageView::notifySetup(const QList<Okular::Page *> &pageSet, int setupFlags)
                 d->mouseAnnotation->updateAnnotationPointers();
 
                 for (AnnotWindow *aw : std::as_const(d->m_annowindows)) {
-                    Okular::Annotation *newA = d->document->page(aw->pageNumber())->annotation(aw->annotation()->uniqueName());
-                    aw->updateAnnotation(newA);
+                    if (aw->annotation()) {
+                        Okular::Annotation *newA = d->document->page(aw->pageNumber())->annotation(aw->annotation()->uniqueName());
+                        aw->updateAnnotation(newA);
+                    }
                 }
+                if (d->highlightToolbar) {
+                    d->highlightToolbar->clear();
+                }
+                d->pressedCommentBadge = {nullptr, -1};
 
                 const QRect viewportRect(horizontalScrollBar()->value(), verticalScrollBar()->value(), viewport()->width(), viewport()->height());
                 for (int i = 0; i < count; i++) {
@@ -1450,6 +1986,14 @@ void PageView::notifySetup(const QList<Okular::Page *> &pageSet, int setupFlags)
 
     // mouseAnnotation must not access our PageViewItem widgets any longer
     d->mouseAnnotation->reset();
+    d->pressedCommentBadge = {nullptr, -1};
+    d->browseTextSelectPending = false;
+    if (d->selectionPopup) {
+        d->selectionPopup->hide();
+    }
+    if (d->highlightToolbar) {
+        d->highlightToolbar->clear();
+    }
 
     // delete all widgets (one for each page in pageSet)
     qDeleteAll(d->items);
@@ -1727,6 +2271,12 @@ void PageView::notifyPageChanged(int pageNumber, int changedFlags)
         }
 
         d->mouseAnnotation->notifyAnnotationChanged(pageNumber);
+
+        if (d->highlightToolbar && d->highlightToolbar->isVisible() && d->highlightToolbar->pageNumber() == pageNumber) {
+            if (!annots.contains(d->highlightToolbar->annotation())) {
+                d->highlightToolbar->clear();
+            }
+        }
     }
 
     if (changedFlags & DocumentObserver::BoundingBox) {
@@ -2189,7 +2739,9 @@ void PageView::paintEvent(QPaintEvent *pe)
             if (d->annotator && d->annotator->routePaints(contentsRect)) {
                 d->annotator->routePaint(&pixmapPainter, contentsRect);
             }
-            // 3b) Layer 1: give mouseAnnotation painting control
+            // 3b) Layer 1: comment badges and active highlight frames
+            drawCommentBadgesAndActiveFrames(&pixmapPainter, contentsRect);
+            // 3c) Layer 1: give mouseAnnotation painting control
             d->mouseAnnotation->routePaint(&pixmapPainter, contentsRect);
 
             // 4) Layer 2: overlays
@@ -2225,7 +2777,9 @@ void PageView::paintEvent(QPaintEvent *pe)
             if (d->annotator && d->annotator->routePaints(contentsRect)) {
                 d->annotator->routePaint(&screenPainter, contentsRect);
             }
-            // 3b) Layer 1: give mouseAnnotation painting control
+            // 3b) Layer 1: comment badges and active highlight frames
+            drawCommentBadgesAndActiveFrames(&screenPainter, contentsRect);
+            // 3c) Layer 1: give mouseAnnotation painting control
             d->mouseAnnotation->routePaint(&screenPainter, contentsRect);
 
             // 4) Layer 2: overlays
@@ -2305,6 +2859,7 @@ void PageView::resizeEvent(QResizeEvent *e)
 
     d->verticalScrollBarVisible = verticalScrollBar()->isVisible();
     d->horizontalScrollBarVisible = horizontalScrollBar()->isVisible();
+    repositionFloatingOverlays();
 }
 
 void PageView::keyPressEvent(QKeyEvent *e)
@@ -2368,6 +2923,12 @@ void PageView::keyPressEvent(QKeyEvent *e)
         Q_EMIT escPressed();
         selectionClear(d->tableDividersGuessed ? ClearOnlyDividers : ClearAllSelection);
         textSelectionClear();
+        d->browseTextSelectPending = false;
+        d->pressedCommentBadge = {nullptr, -1};
+        if (d->highlightToolbar && d->highlightToolbar->isVisible()) {
+            d->highlightToolbar->clear();
+            viewport()->update();
+        }
         d->mousePressPos = QPointF();
         if (d->aPrevAction) {
             d->aPrevAction->trigger();
@@ -2529,7 +3090,23 @@ void PageView::mouseMoveEvent(QMouseEvent *e)
     switch (d->mouseMode) {
     case Okular::Settings::EnumMouseMode::Browse: {
         if (leftButton) {
-            if (d->mouseAnnotation->isActive()) {
+            if (d->browseTextSelectPending || d->mouseTextSelecting) {
+                if (!d->mouseTextSelecting && d->document->supportsSearching() && ((eventPos - d->mouseSelectPos).manhattanLength() > 5)) {
+                    d->mouseTextSelecting = true;
+                    d->browseTextSelectPending = false;
+                    if (d->selectionPopup) {
+                        d->selectionPopup->hide();
+                    }
+                    if (d->highlightToolbar && d->highlightToolbar->isVisible()) {
+                        d->highlightToolbar->clear();
+                        viewport()->update();
+                    }
+                }
+                if (d->mouseTextSelecting) {
+                    updateSelection(eventPos);
+                    updateCursor();
+                }
+            } else if (d->mouseAnnotation->isActive()) {
                 // if left button pressed and annotation is focused, forward move event
                 d->mouseAnnotation->routeMouseMoveEvent(pageItem, eventPos, leftButton);
             }
@@ -2666,27 +3243,71 @@ void PageView::mousePressEvent(QMouseEvent *e)
     // handle mode dependent mouse press actions
     bool leftButton = e->button() == Qt::LeftButton, rightButton = e->button() == Qt::RightButton;
 
+    if (d->selectionPopup) {
+        d->selectionPopup->hide();
+    }
+    if (d->highlightToolbar && d->highlightToolbar->isVisible()) {
+        d->highlightToolbar->clear();
+        viewport()->update();
+    }
+
+    if (leftButton && (d->mouseMode == Okular::Settings::EnumMouseMode::Browse || d->mouseMode == Okular::Settings::EnumMouseMode::TextSelect)) {
+        const QPair<Okular::Annotation *, int> badge = commentBadgeAt(eventPos);
+        if (badge.first) {
+            d->pressedCommentBadge = badge;
+            return;
+        }
+    }
+
     //   Not sure we should erase the selection when clicking with left.
-    if (d->mouseMode != Okular::Settings::EnumMouseMode::TextSelect) {
+    if (d->mouseMode != Okular::Settings::EnumMouseMode::TextSelect && d->mouseMode != Okular::Settings::EnumMouseMode::Browse) {
         textSelectionClear();
     }
 
     switch (d->mouseMode) {
     case Okular::Settings::EnumMouseMode::Browse: // drag start / click / link following
     {
+        d->mouseSelectPos = eventPos;
         PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
         if (leftButton) {
             if (pageItem) {
                 d->mouseAnnotation->routeMousePressEvent(pageItem, eventPos);
             }
 
-            if (!d->mouseOnRect) {
-                d->mouseGrabOffset = QPoint(0, 0);
-                if (!d->pinchZoomActive) {
-                    d->scroller->handleInput(QScroller::InputPress, e->pos(), e->timestamp());
+            if (!d->mouseOnRect || !d->mouseAnnotation->isActive()) {
+                const bool overLink = pageItem && pageItem->page()->objectRect(Okular::ObjectRect::Action, pageItem->absToPageX(eventPos.x()), pageItem->absToPageY(eventPos.y()), pageItem->uncroppedWidth(), pageItem->uncroppedHeight()) != nullptr;
+                if (!overLink && !d->mouseAnnotation->isActive()) {
+                    const bool isTripleClick = d->tripleClickDetectionEnabled && d->lastDoubleClickTime.isValid() && d->lastDoubleClickTime.elapsed() < QApplication::doubleClickInterval() &&
+                        (eventPos - d->lastDoubleClickPos).manhattanLength() < QApplication::startDragDistance();
+                    if (isTripleClick && pageItem && selectLineAt(pageItem, eventPos)) {
+                        d->lastDoubleClickTime.start();
+                        d->lastDoubleClickPos = eventPos;
+                        showSelectionPopup();
+                        break;
+                    }
+
+                    textSelectionClear();
+                    d->tripleClickDetectionEnabled = false;
+
+                    if (pageItem && isPointOverText(pageItem, eventPos)) {
+                        d->browseTextSelectPending = true;
+                    } else if (!d->mouseOnRect) {
+                        d->mouseGrabOffset = QPoint(0, 0);
+                        if (!d->pinchZoomActive) {
+                            d->scroller->handleInput(QScroller::InputPress, e->pos(), e->timestamp());
+                        }
+                        setCursor(Qt::ClosedHandCursor);
+                    }
+                } else {
+                    textSelectionClear();
+                    d->tripleClickDetectionEnabled = false;
                 }
-                setCursor(Qt::ClosedHandCursor);
+            } else {
+                textSelectionClear();
+                d->tripleClickDetectionEnabled = false;
             }
+        } else if (!rightButton) {
+            textSelectionClear();
         }
     } break;
 
@@ -2814,25 +3435,8 @@ void PageView::mousePressEvent(QMouseEvent *e)
             if (isTripleClick) {
                 // TRIPLE-CLICK: Select entire line
                 PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
-                if (pageItem) {
-                    double nX = pageItem->absToPageX(eventPos.x());
-                    double nY = pageItem->absToPageY(eventPos.y());
-
-                    textSelectionClear();
-                    std::unique_ptr<Okular::RegularAreaRect> lineRect = pageItem->page()->lineAt(Okular::NormalizedPoint(nX, nY));
-                    if (lineRect) {
-                        d->document->setPageTextSelection(pageItem->pageNumber(), std::move(lineRect), palette().color(QPalette::Active, QPalette::Highlight));
-                        d->pagesWithTextSelection << pageItem->pageNumber();
-                        if (d->document->isAllowed(Okular::AllowCopy)) {
-                            const QString text = d->selectedText();
-                            if (!text.isEmpty()) {
-                                QClipboard *cb = QApplication::clipboard();
-                                if (cb->supportsSelection()) {
-                                    cb->setText(text, QClipboard::Selection);
-                                }
-                            }
-                        }
-                    }
+                if (pageItem && selectLineAt(pageItem, eventPos)) {
+                    showSelectionPopup();
                 }
                 // Update timestamp for potential 4th click detection
                 d->lastDoubleClickTime.start();
@@ -2881,6 +3485,16 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
         return;
     }
 
+    if (leftButton && d->pressedCommentBadge.first) {
+        const QPair<Okular::Annotation *, int> badge = d->pressedCommentBadge;
+        d->pressedCommentBadge = {nullptr, -1};
+        if ((d->mousePressPos - e->globalPosition()).manhattanLength() < QApplication::startDragDistance()) {
+            openAnnotationWindowInternal(badge.first, badge.second, false);
+        }
+        d->mousePressPos = QPointF();
+        return;
+    }
+
     // if we're editing an annotation, dispatch event to it
     if (d->annotator && d->annotator->active()) {
         PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
@@ -2890,6 +3504,26 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
 
     switch (d->mouseMode) {
     case Okular::Settings::EnumMouseMode::Browse: {
+        if (d->mouseTextSelecting) {
+            d->mouseTextSelecting = false;
+            d->browseTextSelectPending = false;
+            if (d->document->isAllowed(Okular::AllowCopy)) {
+                const QString text = d->selectedText();
+                if (!text.isEmpty()) {
+                    QClipboard *cb = QApplication::clipboard();
+                    if (cb->supportsSelection()) {
+                        cb->setText(text, QClipboard::Selection);
+                    }
+                }
+            }
+            if (!d->selectedText().isEmpty()) {
+                showSelectionPopup();
+            }
+            d->mousePressPos = QPointF();
+            return;
+        }
+        d->browseTextSelectPending = false;
+
         if (!d->pinchZoomActive) {
             d->scroller->handleInput(QScroller::InputRelease, e->pos() + d->mouseGrabOffset, e->timestamp());
         }
@@ -2905,7 +3539,8 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
 
         // if the mouse has not moved since the press, that's a -click-
         if (leftButton && pageItem && pageItem == pageItemPressPos && ((d->mousePressPos - e->globalPosition()).manhattanLength() < QApplication::startDragDistance())) {
-            if (!mouseReleaseOverLink(d->mouseOverLinkObject) && (e->modifiers() == Qt::ShiftModifier)) {
+            const bool overLink = mouseReleaseOverLink(d->mouseOverLinkObject);
+            if (!overLink && (e->modifiers() == Qt::ShiftModifier)) {
                 const double nX = pageItem->absToPageX(eventPos.x());
                 const double nY = pageItem->absToPageY(eventPos.y());
                 const Okular::ObjectRect *rect;
@@ -2932,6 +3567,14 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
                         d->document->processSourceReference(*ref);
                         delete ref;
                     }
+                }
+            } else if (!overLink && !d->mouseAnnotation->isActive() && e->modifiers() == Qt::NoModifier) {
+                const QPair<Okular::HighlightAnnotation *, int> hl = highlightAnnotationAt(pageItem, eventPos);
+                if (hl.first && d->highlightToolbar) {
+                    const bool canModify = d->document->canModifyPageAnnotation(hl.first);
+                    const bool canRemove = d->document->isAllowed(Okular::AllowNotes) && d->document->canRemovePageAnnotation(hl.first);
+                    d->highlightToolbar->showForAnnotation(hl.first, hl.second, annotationViewportRect(pageItem, hl.first), viewport()->rect(), canModify, canRemove);
+                    viewport()->update();
                 }
             }
         } else if (rightButton && !d->mouseAnnotation->isModified()) {
@@ -3339,6 +3982,9 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
                     }
                 }
             }
+            if (!d->selectedText().isEmpty()) {
+                showSelectionPopup();
+            }
         } else if (!d->mousePressPos.isNull() && rightButton) {
             PageViewItem *item = pickItemOnPoint(eventPos.x(), eventPos.y());
             // if there is text selected in the page
@@ -3522,9 +4168,15 @@ void PageView::mouseDoubleClickEvent(QMouseEvent *e)
 {
     if (e->button() == Qt::LeftButton) {
         const QPoint eventPos = contentAreaPoint(e->pos());
-        const PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
+        PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
 
         if (pageItem) {
+            const QPair<Okular::Annotation *, int> badge = commentBadgeAt(eventPos);
+            if (badge.first) {
+                openAnnotationWindowInternal(badge.first, badge.second, false);
+                return;
+            }
+
             // find out normalized mouse coords inside current item
             double nX = pageItem->absToPageX(eventPos.x());
             double nY = pageItem->absToPageY(eventPos.y());
@@ -3542,27 +4194,12 @@ void PageView::mouseDoubleClickEvent(QMouseEvent *e)
                 }
 
                 // DOUBLE-CLICK: Select word
-                textSelectionClear();
-
-                std::unique_ptr<Okular::RegularAreaRect> wordRect = pageItem->page()->wordAt(Okular::NormalizedPoint(nX, nY));
-                if (wordRect) {
-                    // TODO words with hyphens across pages
-                    d->document->setPageTextSelection(pageItem->pageNumber(), std::move(wordRect), palette().color(QPalette::Active, QPalette::Highlight));
-                    d->pagesWithTextSelection << pageItem->pageNumber();
-                    if (d->document->isAllowed(Okular::AllowCopy)) {
-                        const QString text = d->selectedText();
-                        if (!text.isEmpty()) {
-                            QClipboard *cb = QApplication::clipboard();
-                            if (cb->supportsSelection()) {
-                                cb->setText(text, QClipboard::Selection);
-                            }
-                        }
-                    }
-
+                if (selectWordAt(pageItem, eventPos)) {
                     // Enable triple-click detection after successful word selection
                     d->tripleClickDetectionEnabled = true;
                     d->lastDoubleClickTime.start();
                     d->lastDoubleClickPos = eventPos;
+                    showSelectionPopup();
                     return;
                 }
             }
@@ -3574,6 +4211,25 @@ void PageView::mouseDoubleClickEvent(QMouseEvent *e)
             if (orect) {
                 ann = static_cast<const Okular::AnnotationObjectRect *>(orect)->annotation();
             }
+
+            if (d->mouseMode == Okular::Settings::EnumMouseMode::Browse && (!ann || ann->subType() == Okular::Annotation::AHighlight)) {
+                const bool isQuadClick = d->tripleClickDetectionEnabled && d->lastDoubleClickTime.isValid() && d->lastDoubleClickTime.elapsed() < QApplication::doubleClickInterval() &&
+                    (eventPos - d->lastDoubleClickPos).manhattanLength() < QApplication::startDragDistance();
+                if (isQuadClick) {
+                    textSelectionClear();
+                    d->tripleClickDetectionEnabled = false;
+                    return;
+                }
+                if (isPointOverText(pageItem, eventPos) && selectWordAt(pageItem, eventPos)) {
+                    d->browseTextSelectPending = false;
+                    d->tripleClickDetectionEnabled = true;
+                    d->lastDoubleClickTime.start();
+                    d->lastDoubleClickPos = eventPos;
+                    showSelectionPopup();
+                    return;
+                }
+            }
+
             if (ann && ann->subType() != Okular::Annotation::AWidget) {
                 openAnnotationWindow(ann, pageItem->pageNumber());
             }
@@ -3689,7 +4345,15 @@ bool PageView::viewportEvent(QEvent *e)
         && (d->mouseMode == Okular::Settings::EnumMouseMode::Browse || d->mouseMode == Okular::Settings::EnumMouseMode::RectSelect || d->mouseMode == Okular::Settings::EnumMouseMode::TextSelect ||
             d->mouseMode == Okular::Settings::EnumMouseMode::TrimSelect)) {
         QHelpEvent *he = static_cast<QHelpEvent *>(e);
-        if (d->mouseAnnotation->isMouseOver()) {
+        const QPair<Okular::Annotation *, int> badge = commentBadgeAt(contentAreaPoint(he->pos()));
+        if (badge.first) {
+            const PageViewItem *item = d->items.value(badge.second);
+            QRect tipRect;
+            if (item && badge.first->subType() == Okular::Annotation::AHighlight) {
+                tipRect = commentBadgeRect(item, static_cast<const Okular::HighlightAnnotation *>(badge.first)).translated(-contentAreaPosition());
+            }
+            QToolTip::showText(he->globalPos(), GuiUtils::prettyToolTip(badge.first), viewport(), tipRect);
+        } else if (d->mouseAnnotation->isMouseOver()) {
             d->mouseAnnotation->routeTooltipEvent(he);
         } else {
             const QPoint eventPos = contentAreaPoint(he->pos());
@@ -3744,6 +4408,7 @@ void PageView::scrollContentsBy(int dx, int dy)
         viewport()->update(rect);
     }
 
+    repositionFloatingOverlays();
     updateCursor();
 }
 // END widget events
@@ -4041,6 +4706,9 @@ PageViewItem *PageView::pickItemOnPoint(int x, int y)
 
 void PageView::textSelectionClear()
 {
+    if (d->selectionPopup) {
+        d->selectionPopup->hide();
+    }
     // something to clear
     if (!d->pagesWithTextSelection.isEmpty()) {
         for (const int page : std::as_const(d->pagesWithTextSelection)) {
@@ -4588,6 +5256,11 @@ void PageView::updateCursor(const QPoint p)
                 setCursor(Qt::IBeamCursor);
                 return;
             }
+            if (commentBadgeAt(p).first) {
+                hideLinkPreview();
+                setCursor(Qt::PointingHandCursor);
+                return;
+            }
             cursorShapeFallback = Qt::IBeamCursor;
             break;
         case Okular::Settings::EnumMouseMode::Magnifier:
@@ -4605,11 +5278,25 @@ void PageView::updateCursor(const QPoint p)
             break;
         case Okular::Settings::EnumMouseMode::Browse:
             d->mouseOnRect = false;
+            if (d->mouseTextSelecting) {
+                hideLinkPreview();
+                setCursor(Qt::IBeamCursor);
+                return;
+            }
+            if (commentBadgeAt(p).first) {
+                hideLinkPreview();
+                d->mouseOnRect = true;
+                setCursor(Qt::PointingHandCursor);
+                return;
+            }
             if (d->mouseAnnotation->isMouseOver()) {
                 hideLinkPreview();
                 d->mouseOnRect = true;
                 setCursor(d->mouseAnnotation->cursor());
                 return;
+            }
+            if (isPointOverText(pageItem, p)) {
+                cursorShapeFallback = Qt::IBeamCursor;
             } else {
                 cursorShapeFallback = Qt::OpenHandCursor;
             }
@@ -5209,6 +5896,8 @@ void PageView::slotRelayoutPages()
     if (wasUpdatesEnabled && !d->pinchZoomActive) {
         viewport()->update();
     }
+
+    repositionFloatingOverlays();
 }
 
 void PageView::delayedResizeEvent()
