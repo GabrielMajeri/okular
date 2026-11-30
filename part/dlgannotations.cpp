@@ -6,6 +6,7 @@
 
 #include "dlgannotations.h"
 
+#include "commentcolorpalettewidget.h"
 #include "widgetannottools.h"
 
 #include <KLocalizedString>
@@ -47,6 +48,17 @@ DlgAnnotations::DlgAnnotations(QWidget *parent)
     prefillAnnotations->setObjectName(QStringLiteral("kcfg_PrefillAnnotations"));
     layout->addRow(QString(), prefillAnnotations);
     // END Annotation prefill
+
+    // BEGIN Comment color palette row
+    CommentColorPaletteWidget *commentColorPalette = new CommentColorPaletteWidget(this);
+    commentColorPalette->setObjectName(QStringLiteral("kcfg_CommentColorPalette"));
+    layout->addRow(i18nc("@label Config dialog, annotations page", "Comment color palette:"), commentColorPalette);
+
+    QLabel *paletteInfoLabel = new QLabel(this);
+    paletteInfoLabel->setText(i18nc("@info Config dialog, annotations page", "The first color is used by default for new comments and highlights. Click a swatch to change it, or right-click to set as default or remove."));
+    paletteInfoLabel->setWordWrap(true);
+    layout->addRow(QString(), paletteInfoLabel);
+    // END Comment color palette row
 
     // Silly 1Em spacer:
     layout->addRow(new QLabel(this));

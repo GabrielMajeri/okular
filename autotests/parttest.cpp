@@ -18,6 +18,7 @@
 #include "../core/form.h"
 #include "../core/misc.h"
 #include "../core/page.h"
+#include "../part/highlighttoolbar.h"
 #include "../part/pageview.h"
 #include "../part/part.h"
 #include "../part/presentationwidget.h"
@@ -128,6 +129,7 @@ private Q_SLOTS:
     void testFieldFormatting();
     void testSelectionPopupAndCommentFlow();
     void testSmartBrowseSelectionAndHighlightToolbar();
+    void testCustomCommentColorPalette();
 
 private:
     void simulateMouseSelection(double startX, double startY, double endX, double endY, QWidget *target);
@@ -2932,7 +2934,7 @@ void PartTest::testSmartBrowseSelectionAndHighlightToolbar()
     QToolButton *cyanSwatch = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightColorSwatch_2"));
     QVERIFY(cyanSwatch);
     QTest::mouseClick(cyanSwatch, Qt::LeftButton);
-    QCOMPARE(hl->style().color(), QColor(0x9b, 0xe8, 0xff));
+    QCOMPARE(hl->style().color(), QColor(0x9b, 0xf7, 0xfe));
 
     QToolButton *deleteBtn = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightToolbarDeleteBtn"));
     QVERIFY(deleteBtn);
@@ -2942,6 +2944,101 @@ void PartTest::testSmartBrowseSelectionAndHighlightToolbar()
     // Undo restores the highlight
     part.m_document->undo();
     QCOMPARE(part.m_document->page(0)->annotations().size(), 1);
+}
+
+void PartTest::testCustomCommentColorPalette()
+{
+    const QStringList savedPalette = Okular::Settings::commentColorPalette();
+    auto restoreGuard = qScopeGuard([&savedPalette]() {
+        Okular::Settings::setCommentColorPalette(savedPalette);
+    });
+
+    Okular::Settings::self()->setDefaults();
+
+    const QList<QColor> expectedAdobeDefaults = {
+        QColor(0xff, 0xe5, 0x90),
+        QColor(0xa6, 0xf4, 0x9e),
+        QColor(0x9b, 0xf7, 0xfe),
+        QColor(0xff, 0xb0, 0xc8),
+        QColor(0xff, 0xc7, 0x8e),
+    };
+    QCOMPARE(HighlightToolbarWidget::defaultPalette(), expectedAdobeDefaults);
+    QCOMPARE(HighlightToolbarWidget::presetColors(), expectedAdobeDefaults);
+    QCOMPARE(HighlightToolbarWidget::defaultColor(), QColor(0xff, 0xe5, 0x90));
+
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTimer *delayResizeEventTimer = part.m_pageView->findChildren<QTimer *>(QStringLiteral("delayResizeEventTimer")).at(0);
+    if (delayResizeEventTimer->isActive()) {
+        QTest::qWait(delayResizeEventTimer->interval() * 2);
+    }
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+
+    // Verify PreferencesDialog hosts the KConfig-managed CommentColorPaletteWidget
+    KConfigDialog *dialog = part.realSlotPreferences();
+    qApp->processEvents();
+    QWidget *paletteWidget = dialog->findChild<QWidget *>(QStringLiteral("kcfg_CommentColorPalette"));
+    QVERIFY(paletteWidget);
+    QCOMPARE(paletteWidget->property("colors").toStringList(),
+             (QStringList{QStringLiteral("#ffe590"), QStringLiteral("#a6f49e"), QStringLiteral("#9bf7fe"), QStringLiteral("#ffb0c8"), QStringLiteral("#ffc78e")}));
+
+    QSignalSpy changedSpy(paletteWidget, SIGNAL(changed()));
+    QVERIFY(changedSpy.isValid());
+    QVERIFY(paletteWidget->setProperty("colors", QStringList{QStringLiteral("#112233"), QStringLiteral("#445566")}));
+    QCOMPARE(changedSpy.count(), 1);
+    QCOMPARE(paletteWidget->property("colors").toStringList(), (QStringList{QStringLiteral("#112233"), QStringLiteral("#445566")}));
+
+    // Setting the same list again must not emit changed()
+    QVERIFY(paletteWidget->setProperty("colors", QStringList{QStringLiteral("#112233"), QStringLiteral("#445566")}));
+    QCOMPARE(changedSpy.count(), 1);
+
+    // Empty list falls back to Adobe Reader default palette
+    QVERIFY(paletteWidget->setProperty("colors", QStringList{}));
+    QCOMPARE(changedSpy.count(), 2);
+    QCOMPARE(paletteWidget->property("colors").toStringList(),
+             (QStringList{QStringLiteral("#ffe590"), QStringLiteral("#a6f49e"), QStringLiteral("#9bf7fe"), QStringLiteral("#ffb0c8"), QStringLiteral("#ffc78e")}));
+    delete dialog;
+
+    // Update KConfig palette and verify HighlightToolbarWidget & new highlights update live
+    Okular::Settings::setCommentColorPalette({QStringLiteral("#ff5555"), QStringLiteral("#55aa55")});
+    QVERIFY(QMetaObject::invokeMethod(&part, "slotNewConfig"));
+
+    QFrame *hlToolbar = part.m_pageView->findChild<QFrame *>(QStringLiteral("HighlightToolbarWidget"));
+    QVERIFY(hlToolbar);
+    QToolButton *swatch0 = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightColorSwatch_0"));
+    QToolButton *swatch1 = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightColorSwatch_1"));
+    QToolButton *swatch2 = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightColorSwatch_2"));
+    QVERIFY(swatch0);
+    QVERIFY(swatch1);
+    QVERIFY(!swatch2);
+    QCOMPARE(swatch0->property("swatchColor").value<QColor>(), QColor(0xff, 0x55, 0x55));
+    QCOMPARE(swatch1->property("swatchColor").value<QColor>(), QColor(0x55, 0xaa, 0x55));
+
+    // Creating a new highlight uses the new first palette color by default
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseNormal"));
+    const int width = part.m_pageView->horizontalScrollBar()->maximum() + part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->verticalScrollBar()->maximum() + part.m_pageView->viewport()->height();
+    simulateMouseSelection(width * 0.22, height * 0.052, width * 0.7, height * 0.052, part.m_pageView->viewport());
+
+    QFrame *selPopup = part.m_pageView->findChild<QFrame *>(QStringLiteral("SelectionPopupWidget"));
+    QVERIFY(selPopup);
+    QTRY_VERIFY(selPopup->isVisible());
+    QToolButton *hlBtn = selPopup->findChild<QToolButton *>(QStringLiteral("SelectionPopupHighlightBtn"));
+    QVERIFY(hlBtn);
+    QTest::mouseClick(hlBtn, Qt::LeftButton);
+
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *hl = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(hl);
+    QCOMPARE(hl->style().color(), QColor(0xff, 0x55, 0x55));
 }
 
 } // namespace Okular

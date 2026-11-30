@@ -7,6 +7,7 @@
  <kcfgfile arg="true" />
  <signal name="builtinAnnotationToolsChanged" />
  <signal name="quickAnnotationToolsChanged" />
+ <signal name="commentColorPaletteChanged" />
  <signal name="viewContinuousChanged" />
  <signal name="rowSpacingChanged" />
  <signal name="colorModesChanged2" >
@@ -173,6 +174,10 @@
   </entry>
   <entry key="QuickAnnotationDefaultAction" type="UInt">
    <default>0</default>
+  </entry>
+  <entry key="CommentColorPalette" type="StringList">
+   <default code="true">QStringList{QStringLiteral("#ffe590"), QStringLiteral("#a6f49e"), QStringLiteral("#9bf7fe"), QStringLiteral("#ffb0c8"), QStringLiteral("#ffc78e")}</default>
+   <emit signal="commentColorPaletteChanged" />
   </entry>
  </group>
  <group name="Zoom">

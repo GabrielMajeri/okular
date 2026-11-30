@@ -495,6 +495,7 @@ if(BUILD_DESKTOP)
     part/dlgdebug.cpp
     part/dlgeditor.cpp
     part/dlggeneral.cpp
+    part/commentcolorpalettewidget.cpp
     part/dlgannotations.cpp
     part/dlgperformance.cpp
     part/dlgpresentation.cpp

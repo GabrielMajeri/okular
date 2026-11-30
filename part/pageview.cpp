@@ -370,7 +370,9 @@ public:
     QSet<AnnotWindow *> m_annowindows;
     SelectionPopupWidget *selectionPopup = nullptr;
     HighlightToolbarWidget *highlightToolbar = nullptr;
-    QColor lastHighlightColor = QColor(0xff, 0xf2, 0x75);
+    QList<QColor> lastCommentPalette;
+    QColor lastHighlightColor;
+    void syncCommentColorPalette();
     // other stuff
     QTimer *delayResizeEventTimer = nullptr;
     bool dirtyLayout = false;
@@ -462,6 +464,18 @@ public:
 PageViewPrivate::PageViewPrivate(PageView *qq)
     : q(qq)
 {
+}
+
+void PageViewPrivate::syncCommentColorPalette()
+{
+    const QList<QColor> currentPalette = HighlightToolbarWidget::presetColors();
+    if (currentPalette != lastCommentPalette) {
+        lastCommentPalette = currentPalette;
+        lastHighlightColor = currentPalette.first();
+        if (highlightToolbar) {
+            highlightToolbar->reloadPalette();
+        }
+    }
 }
 
 FormWidgetsController *PageViewPrivate::formWidgetsController()
@@ -696,6 +710,10 @@ PageView::PageView(QWidget *parent, Okular::Document *document)
         d->document->removePageAnnotation(pageNumber, annot);
         viewport()->update();
     });
+
+    d->lastCommentPalette = HighlightToolbarWidget::presetColors();
+    d->lastHighlightColor = HighlightToolbarWidget::defaultColor();
+    connect(Okular::Settings::self(), &Okular::Settings::commentColorPaletteChanged, this, [this]() { d->syncCommentColorPalette(); });
 
     connect(document, &Okular::Document::processMovieAction, this, &PageView::slotProcessMovieAction);
     connect(document, &Okular::Document::processRenditionAction, this, &PageView::slotProcessRenditionAction);
@@ -1318,7 +1336,7 @@ void PageView::drawCommentBadgesAndActiveFrames(QPainter *painter, const QRect &
             if (!ha->contents().trimmed().isEmpty()) {
                 const QRect badge = commentBadgeRect(item, ha);
                 if (badge.intersects(contentsRect)) {
-                    QColor fillColor = ha->style().color().isValid() ? ha->style().color() : QColor(0xff, 0xf2, 0x75);
+                    QColor fillColor = ha->style().color().isValid() ? ha->style().color() : HighlightToolbarWidget::defaultColor();
                     fillColor.setAlpha(255);
                     const QColor borderColor = fillColor.darker(155);
 
@@ -1524,7 +1542,8 @@ void PageView::createAnnotationsFromTextSelection(Okular::HighlightAnnotation::H
     Okular::Annotation *primaryAnnot = nullptr;
     int primaryPage = -1;
 
-    const QColor annotColor = (type == Okular::HighlightAnnotation::Highlight) ? d->lastHighlightColor : QColor(0xe5, 0x39, 0x35);
+    const QColor defaultHlColor = d->lastHighlightColor.isValid() ? d->lastHighlightColor : HighlightToolbarWidget::defaultColor();
+    const QColor annotColor = (type == Okular::HighlightAnnotation::Highlight) ? defaultHlColor : QColor(0xe5, 0x39, 0x35);
 
     for (const int p : std::as_const(pages)) {
         const PageViewItem *item = d->items.value(p);
@@ -1677,6 +1696,8 @@ void PageView::reparseConfig()
     if (d->annotator) {
         d->annotator->reparseConfig();
     }
+
+    d->syncCommentColorPalette();
 
     // Something like invert colors may have changed
     // As we don't have a way to find out the old value

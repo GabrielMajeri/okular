@@ -7,6 +7,7 @@
 #include "highlighttoolbar.h"
 
 #include "core/annotations.h"
+#include "settings.h"
 
 #include <KLocalizedString>
 #include <QEvent>
@@ -16,15 +17,37 @@
 #include <QPalette>
 #include <QToolButton>
 
-QList<QColor> HighlightToolbarWidget::presetColors()
+QList<QColor> HighlightToolbarWidget::defaultPalette()
 {
     return {
-        QColor(0xff, 0xf2, 0x75), // Yellow
-        QColor(0xa8, 0xe6, 0xa3), // Green
-        QColor(0x9b, 0xe8, 0xff), // Cyan
-        QColor(0xff, 0xb3, 0xd9), // Pink
-        QColor(0xff, 0xcc, 0x80), // Orange
+        QColor(0xff, 0xe5, 0x90), // Adobe Reader Yellow
+        QColor(0xa6, 0xf4, 0x9e), // Mint Green
+        QColor(0x9b, 0xf7, 0xfe), // Light Blue / Cyan
+        QColor(0xff, 0xb0, 0xc8), // Soft Pink
+        QColor(0xff, 0xc7, 0x8e), // Soft Orange
     };
+}
+
+QList<QColor> HighlightToolbarWidget::presetColors()
+{
+    const QStringList configured = Okular::Settings::commentColorPalette();
+    QList<QColor> colors;
+    colors.reserve(configured.size());
+    for (const QString &str : configured) {
+        const QColor c = QColor::fromString(str.trimmed());
+        if (c.isValid()) {
+            colors.append(c);
+        }
+    }
+    if (colors.isEmpty()) {
+        return defaultPalette();
+    }
+    return colors;
+}
+
+QColor HighlightToolbarWidget::defaultColor()
+{
+    return presetColors().first();
 }
 
 HighlightToolbarWidget::HighlightToolbarWidget(QWidget *parent)
@@ -68,22 +91,12 @@ HighlightToolbarWidget::HighlightToolbarWidget(QWidget *parent)
 
     addSeparator();
 
-    const QList<QColor> colors = presetColors();
-    for (int i = 0; i < colors.size(); ++i) {
-        const QColor &c = colors.at(i);
-        auto *swatch = new QToolButton(this);
-        swatch->setObjectName(QStringLiteral("HighlightColorSwatch_%1").arg(i));
-        swatch->setFocusPolicy(Qt::NoFocus);
-        swatch->setFixedSize(20, 20);
-        swatch->setProperty("swatchColor", c);
-        connect(swatch, &QToolButton::clicked, this, [this, c]() {
-            if (m_annotation) {
-                Q_EMIT colorSelected(m_annotation, m_pageNumber, c);
-            }
-        });
-        m_swatchBtns.append(swatch);
-        layout->addWidget(swatch);
-    }
+    m_swatchesLayout = new QHBoxLayout();
+    m_swatchesLayout->setContentsMargins(0, 0, 0, 0);
+    m_swatchesLayout->setSpacing(4);
+    layout->addLayout(m_swatchesLayout);
+
+    reloadPalette();
 
     addSeparator();
 
@@ -106,10 +119,47 @@ HighlightToolbarWidget::HighlightToolbarWidget(QWidget *parent)
     hide();
 }
 
+void HighlightToolbarWidget::reloadPalette()
+{
+    if (!m_swatchesLayout) {
+        return;
+    }
+
+    for (QToolButton *swatch : std::as_const(m_swatchBtns)) {
+        m_swatchesLayout->removeWidget(swatch);
+        delete swatch;
+    }
+    m_swatchBtns.clear();
+
+    const QList<QColor> colors = presetColors();
+    for (int i = 0; i < colors.size(); ++i) {
+        const QColor &c = colors.at(i);
+        auto *swatch = new QToolButton(this);
+        swatch->setObjectName(QStringLiteral("HighlightColorSwatch_%1").arg(i));
+        swatch->setFocusPolicy(Qt::NoFocus);
+        swatch->setFixedSize(20, 20);
+        swatch->setProperty("swatchColor", c);
+        swatch->setToolTip(c.name());
+        swatch->setEnabled(m_canModify);
+        connect(swatch, &QToolButton::clicked, this, [this, c]() {
+            if (m_annotation) {
+                Q_EMIT colorSelected(m_annotation, m_pageNumber, c);
+            }
+        });
+        m_swatchBtns.append(swatch);
+        m_swatchesLayout->addWidget(swatch);
+    }
+
+    updateSwatchSelection(m_annotation ? m_annotation->style().color() : QColor());
+    adjustSize();
+    resize(sizeHint());
+}
+
 void HighlightToolbarWidget::showForAnnotation(Okular::Annotation *annot, int pageNumber, const QRect &annotViewportRect, const QRect &viewportBounds, bool canModify, bool canRemove)
 {
     m_annotation = annot;
     m_pageNumber = pageNumber;
+    m_canModify = canModify;
     if (!annot) {
         hide();
         return;

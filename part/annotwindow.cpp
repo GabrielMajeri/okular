@@ -18,6 +18,7 @@
 #include <QApplication>
 #include <QBoxLayout>
 #include <QClipboard>
+#include <QColorDialog>
 #include <QEvent>
 #include <QFont>
 #include <QFontMetrics>
@@ -536,7 +537,7 @@ void AnnotWindow::reloadInfo()
         }
     }
     if (!newcolor.isValid()) {
-        newcolor = m_annot->style().color().isValid() ? QColor(m_annot->style().color().red(), m_annot->style().color().green(), m_annot->style().color().blue(), 255) : QColor(0xff, 0xf2, 0x75);
+        newcolor = m_annot->style().color().isValid() ? QColor(m_annot->style().color().red(), m_annot->style().color().green(), m_annot->style().color().blue(), 255) : HighlightToolbarWidget::defaultColor();
     }
     m_color = newcolor;
     updateThemeStyle();
@@ -626,6 +627,17 @@ void AnnotWindow::slotOptionBtn()
             QAction *colorAct = colorMenu->addAction(createColorSwatchIcon(c), c.name());
             connect(colorAct, &QAction::triggered, this, [this, c]() { Q_EMIT changeColorRequested(m_annot, m_page, c); });
         }
+        colorMenu->addSeparator();
+        QAction *customColorAct = colorMenu->addAction(QIcon::fromTheme(QStringLiteral("color-picker"), QIcon::fromTheme(QStringLiteral("preferences-desktop-color"))), i18n("Custom Color…"));
+        connect(customColorAct, &QAction::triggered, this, [this]() {
+            if (!m_annot) {
+                return;
+            }
+            const QColor chosen = QColorDialog::getColor(m_color.isValid() ? m_color : HighlightToolbarWidget::defaultColor(), this, i18n("Choose Annotation Color"));
+            if (chosen.isValid() && m_annot) {
+                Q_EMIT changeColorRequested(m_annot, m_page, chosen);
+            }
+        });
     }
 
     QAction *copyAct = menu.addAction(QIcon::fromTheme(QStringLiteral("edit-copy")), i18n("Copy Comment Text"));
@@ -738,7 +750,7 @@ void AnnotWindow::updateThemeStyle()
     const QString accentText = pal.color(QPalette::HighlightedText).name();
     const QString disabledBg = pal.color(QPalette::Button).name();
     const QString disabledText = pal.color(QPalette::Disabled, QPalette::ButtonText).name();
-    const QString barColor = m_color.isValid() ? m_color.name() : QStringLiteral("#fff275");
+    const QString barColor = m_color.isValid() ? m_color.name() : HighlightToolbarWidget::defaultColor().name();
 
     setStyleSheet(QStringLiteral(
         "AnnotWindow {"
