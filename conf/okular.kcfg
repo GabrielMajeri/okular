@@ -179,6 +179,21 @@
    <default code="true">QStringList{QStringLiteral("#ffe590"), QStringLiteral("#a6f49e"), QStringLiteral("#9bf7fe"), QStringLiteral("#ffb0c8"), QStringLiteral("#ffc78e")}</default>
    <emit signal="commentColorPaletteChanged" />
   </entry>
+  <entry key="LastCommentColor" type="Color">
+   <default code="true">QColor()</default>
+  </entry>
+  <entry key="LastHighlightColor" type="Color">
+   <default code="true">QColor()</default>
+  </entry>
+  <entry key="LastUnderlineColor" type="Color">
+   <default code="true">QColor()</default>
+  </entry>
+  <entry key="LastStrikeOutColor" type="Color">
+   <default code="true">QColor()</default>
+  </entry>
+  <entry key="LastSquigglyColor" type="Color">
+   <default code="true">QColor()</default>
+  </entry>
  </group>
  <group name="Zoom">
    <entry key="ZoomMode" type="UInt" >

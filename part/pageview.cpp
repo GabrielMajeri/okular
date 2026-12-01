@@ -371,7 +371,6 @@ public:
     SelectionPopupWidget *selectionPopup = nullptr;
     HighlightToolbarWidget *highlightToolbar = nullptr;
     QList<QColor> lastCommentPalette;
-    QColor lastHighlightColor;
     void syncCommentColorPalette();
     // other stuff
     QTimer *delayResizeEventTimer = nullptr;
@@ -470,8 +469,23 @@ void PageViewPrivate::syncCommentColorPalette()
 {
     const QList<QColor> currentPalette = HighlightToolbarWidget::presetColors();
     if (currentPalette != lastCommentPalette) {
+        const QColor oldDefault = lastCommentPalette.isEmpty() ? QColor() : lastCommentPalette.first();
+        const QColor newDefault = currentPalette.first();
+        bool savedChanged = false;
+
+        auto syncRemembered = [&](const QColor &stored, auto setter) {
+            if (stored.isValid() && (!currentPalette.contains(stored) || (oldDefault != newDefault && stored == oldDefault))) {
+                setter(newDefault);
+                savedChanged = true;
+            }
+        };
+        syncRemembered(Okular::Settings::lastCommentColor(), [](const QColor &c) { Okular::Settings::setLastCommentColor(c); });
+        syncRemembered(Okular::Settings::lastHighlightColor(), [](const QColor &c) { Okular::Settings::setLastHighlightColor(c); });
+        if (savedChanged) {
+            Okular::Settings::self()->save();
+        }
+
         lastCommentPalette = currentPalette;
-        lastHighlightColor = currentPalette.first();
         if (highlightToolbar) {
             highlightToolbar->reloadPalette();
         }
@@ -712,7 +726,6 @@ PageView::PageView(QWidget *parent, Okular::Document *document)
     });
 
     d->lastCommentPalette = HighlightToolbarWidget::presetColors();
-    d->lastHighlightColor = HighlightToolbarWidget::defaultColor();
     connect(Okular::Settings::self(), &Okular::Settings::commentColorPaletteChanged, this, [this]() { d->syncCommentColorPalette(); });
 
     connect(document, &Okular::Document::processMovieAction, this, &PageView::slotProcessMovieAction);
@@ -1154,11 +1167,18 @@ void PageView::openAnnotationWindowInternal(Okular::Annotation *annotation, int 
                 d->document->removePageAnnotation(page, annot);
             }
         });
-        connect(existWindow, &AnnotWindow::changeColorRequested, this, &PageView::changeAnnotationColor);
+        connect(existWindow, &AnnotWindow::changeColorRequested, this, [this](Okular::Annotation *annot, int page, const QColor &color) {
+            changeAnnotationColor(annot, page, color, true);
+        });
         connect(existWindow, &AnnotWindow::propertiesRequested, this, [this](Okular::Annotation *annot, int page) {
             if (annot && page != -1) {
+                const QColor oldColor = annot->style().color();
                 AnnotsPropertiesDialog propdialog(this, d->document, page, annot);
                 propdialog.exec();
+                const QColor newColor = annot->style().color();
+                if (newColor.isValid() && newColor != oldColor) {
+                    rememberAnnotationColor(annot, newColor, true);
+                }
             }
         });
 
@@ -1542,8 +1562,7 @@ void PageView::createAnnotationsFromTextSelection(Okular::HighlightAnnotation::H
     Okular::Annotation *primaryAnnot = nullptr;
     int primaryPage = -1;
 
-    const QColor defaultHlColor = d->lastHighlightColor.isValid() ? d->lastHighlightColor : HighlightToolbarWidget::defaultColor();
-    const QColor annotColor = (type == Okular::HighlightAnnotation::Highlight) ? defaultHlColor : QColor(0xe5, 0x39, 0x35);
+    const QColor annotColor = colorForNewAnnotation(type, openComment);
 
     for (const int p : std::as_const(pages)) {
         const PageViewItem *item = d->items.value(p);
@@ -1620,18 +1639,66 @@ void PageView::createAnnotationsFromTextSelection(Okular::HighlightAnnotation::H
     }
 }
 
-void PageView::changeAnnotationColor(Okular::Annotation *annot, int pageNumber, const QColor &color)
+QColor PageView::colorForNewAnnotation(Okular::HighlightAnnotation::HighlightType type, bool isComment) const
 {
-    if (!annot || pageNumber < 0 || !color.isValid() || !d->document->canModifyPageAnnotation(annot)) {
+    switch (type) {
+    case Okular::HighlightAnnotation::Highlight: {
+        const QColor remembered = isComment ? Okular::Settings::lastCommentColor() : Okular::Settings::lastHighlightColor();
+        return remembered.isValid() ? remembered : HighlightToolbarWidget::defaultColor();
+    }
+    case Okular::HighlightAnnotation::Underline: {
+        const QColor remembered = Okular::Settings::lastUnderlineColor();
+        return remembered.isValid() ? remembered : QColor(0xe5, 0x39, 0x35);
+    }
+    case Okular::HighlightAnnotation::StrikeOut: {
+        const QColor remembered = Okular::Settings::lastStrikeOutColor();
+        return remembered.isValid() ? remembered : QColor(0xe5, 0x39, 0x35);
+    }
+    case Okular::HighlightAnnotation::Squiggly: {
+        const QColor remembered = Okular::Settings::lastSquigglyColor();
+        return remembered.isValid() ? remembered : QColor(0xe5, 0x39, 0x35);
+    }
+    }
+    return HighlightToolbarWidget::defaultColor();
+}
+
+void PageView::rememberAnnotationColor(const Okular::Annotation *annot, const QColor &color, bool isCommentContext)
+{
+    if (!annot || !color.isValid()) {
         return;
     }
 
     if (annot->subType() == Okular::Annotation::AHighlight) {
         const auto *ha = static_cast<const Okular::HighlightAnnotation *>(annot);
-        if (ha->highlightType() == Okular::HighlightAnnotation::Highlight) {
-            d->lastHighlightColor = color;
+        switch (ha->highlightType()) {
+        case Okular::HighlightAnnotation::Highlight:
+            if (isCommentContext || !ha->contents().trimmed().isEmpty()) {
+                Okular::Settings::setLastCommentColor(color);
+            } else {
+                Okular::Settings::setLastHighlightColor(color);
+            }
+            break;
+        case Okular::HighlightAnnotation::Underline:
+            Okular::Settings::setLastUnderlineColor(color);
+            break;
+        case Okular::HighlightAnnotation::StrikeOut:
+            Okular::Settings::setLastStrikeOutColor(color);
+            break;
+        case Okular::HighlightAnnotation::Squiggly:
+            Okular::Settings::setLastSquigglyColor(color);
+            break;
         }
+        Okular::Settings::self()->save();
     }
+}
+
+void PageView::changeAnnotationColor(Okular::Annotation *annot, int pageNumber, const QColor &color, bool isCommentContext)
+{
+    if (!annot || pageNumber < 0 || !color.isValid() || !d->document->canModifyPageAnnotation(annot)) {
+        return;
+    }
+
+    rememberAnnotationColor(annot, color, isCommentContext);
 
     d->document->prepareToModifyAnnotationProperties(annot);
     annot->style().setColor(color);

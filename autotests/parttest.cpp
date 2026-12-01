@@ -130,6 +130,7 @@ private Q_SLOTS:
     void testSelectionPopupAndCommentFlow();
     void testSmartBrowseSelectionAndHighlightToolbar();
     void testCustomCommentColorPalette();
+    void testSeparateRememberedAnnotationColors();
 
 private:
     void simulateMouseSelection(double startX, double startY, double endX, double endY, QWidget *target);
@@ -2877,6 +2878,21 @@ void PartTest::testSelectionPopupAndCommentFlow()
 
 void PartTest::testSmartBrowseSelectionAndHighlightToolbar()
 {
+    const QColor savedLastComment = Okular::Settings::lastCommentColor();
+    const QColor savedLastHighlight = Okular::Settings::lastHighlightColor();
+    const QColor savedLastUnderline = Okular::Settings::lastUnderlineColor();
+    const QColor savedLastStrikeOut = Okular::Settings::lastStrikeOutColor();
+    const QColor savedLastSquiggly = Okular::Settings::lastSquigglyColor();
+    auto restoreGuard = qScopeGuard([&]() {
+        Okular::Settings::setLastCommentColor(savedLastComment);
+        Okular::Settings::setLastHighlightColor(savedLastHighlight);
+        Okular::Settings::setLastUnderlineColor(savedLastUnderline);
+        Okular::Settings::setLastStrikeOutColor(savedLastStrikeOut);
+        Okular::Settings::setLastSquigglyColor(savedLastSquiggly);
+        Okular::Settings::self()->save();
+    });
+    Okular::Settings::setLastHighlightColor(QColor());
+
     Okular::Part part(nullptr, {});
     QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
     part.widget()->resize(800, 600);
@@ -2949,8 +2965,19 @@ void PartTest::testSmartBrowseSelectionAndHighlightToolbar()
 void PartTest::testCustomCommentColorPalette()
 {
     const QStringList savedPalette = Okular::Settings::commentColorPalette();
-    auto restoreGuard = qScopeGuard([&savedPalette]() {
+    const QColor savedLastComment = Okular::Settings::lastCommentColor();
+    const QColor savedLastHighlight = Okular::Settings::lastHighlightColor();
+    const QColor savedLastUnderline = Okular::Settings::lastUnderlineColor();
+    const QColor savedLastStrikeOut = Okular::Settings::lastStrikeOutColor();
+    const QColor savedLastSquiggly = Okular::Settings::lastSquigglyColor();
+    auto restoreGuard = qScopeGuard([&]() {
         Okular::Settings::setCommentColorPalette(savedPalette);
+        Okular::Settings::setLastCommentColor(savedLastComment);
+        Okular::Settings::setLastHighlightColor(savedLastHighlight);
+        Okular::Settings::setLastUnderlineColor(savedLastUnderline);
+        Okular::Settings::setLastStrikeOutColor(savedLastStrikeOut);
+        Okular::Settings::setLastSquigglyColor(savedLastSquiggly);
+        Okular::Settings::self()->save();
     });
 
     Okular::Settings::self()->setDefaults();
@@ -3039,6 +3066,169 @@ void PartTest::testCustomCommentColorPalette()
     auto *hl = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
     QVERIFY(hl);
     QCOMPARE(hl->style().color(), QColor(0xff, 0x55, 0x55));
+}
+
+void PartTest::testSeparateRememberedAnnotationColors()
+{
+    const QStringList savedPalette = Okular::Settings::commentColorPalette();
+    const QColor savedLastComment = Okular::Settings::lastCommentColor();
+    const QColor savedLastHighlight = Okular::Settings::lastHighlightColor();
+    const QColor savedLastUnderline = Okular::Settings::lastUnderlineColor();
+    const QColor savedLastStrikeOut = Okular::Settings::lastStrikeOutColor();
+    const QColor savedLastSquiggly = Okular::Settings::lastSquigglyColor();
+    auto restoreGuard = qScopeGuard([&]() {
+        Okular::Settings::setCommentColorPalette(savedPalette);
+        Okular::Settings::setLastCommentColor(savedLastComment);
+        Okular::Settings::setLastHighlightColor(savedLastHighlight);
+        Okular::Settings::setLastUnderlineColor(savedLastUnderline);
+        Okular::Settings::setLastStrikeOutColor(savedLastStrikeOut);
+        Okular::Settings::setLastSquigglyColor(savedLastSquiggly);
+        Okular::Settings::self()->save();
+    });
+
+    Okular::Settings::self()->setDefaults();
+
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTimer *delayResizeEventTimer = part.m_pageView->findChildren<QTimer *>(QStringLiteral("delayResizeEventTimer")).at(0);
+    if (delayResizeEventTimer->isActive()) {
+        QTest::qWait(delayResizeEventTimer->interval() * 2);
+    }
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseNormal"));
+
+    const int width = part.m_pageView->horizontalScrollBar()->maximum() + part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->verticalScrollBar()->maximum() + part.m_pageView->viewport()->height();
+    const int mouseY = height * 0.052;
+    const int mouseStartX = width * 0.22;
+    const int mouseEndX = width * 0.7;
+
+    auto selectPopupButton = [&](const QString &btnName) {
+        simulateMouseSelection(mouseStartX, mouseY, mouseEndX, mouseY, part.m_pageView->viewport());
+        QFrame *selPopup = part.m_pageView->findChild<QFrame *>(QStringLiteral("SelectionPopupWidget"));
+        QVERIFY(selPopup);
+        QTRY_VERIFY(selPopup->isVisible());
+        QToolButton *btn = selPopup->findChild<QToolButton *>(btnName);
+        QVERIFY(btn);
+        QTest::mouseClick(btn, Qt::LeftButton);
+    };
+
+    auto changeFirstAnnotationColorViaToolbar = [&](int swatchIdx) {
+        QCOMPARE(part.m_document->page(0)->annotations().size(), 1);
+        auto *hl = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+        QVERIFY(hl);
+        const Okular::NormalizedRect hlRect = hl->transformedBoundingRectangle();
+        const QPoint hlClick(qRound(width * ((hlRect.left + hlRect.right) * 0.5)), mouseY);
+        QTest::mouseMove(part.m_pageView->viewport(), hlClick);
+        QTest::mouseClick(part.m_pageView->viewport(), Qt::LeftButton, Qt::NoModifier, hlClick);
+
+        QFrame *hlToolbar = part.m_pageView->findChild<QFrame *>(QStringLiteral("HighlightToolbarWidget"));
+        QVERIFY(hlToolbar);
+        QTRY_VERIFY(hlToolbar->isVisible());
+        QToolButton *swatch = hlToolbar->findChild<QToolButton *>(QStringLiteral("HighlightColorSwatch_%1").arg(swatchIdx));
+        QVERIFY(swatch);
+        QTest::mouseClick(swatch, Qt::LeftButton);
+    };
+
+    // 1. Add a comment -> starts with Adobe Reader yellow (#ffe590), change its color to Cyan (#9bf7fe)
+    selectPopupButton(QStringLiteral("SelectionPopupCommentBtn"));
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *commentAnnot = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(commentAnnot);
+    QCOMPARE(commentAnnot->style().color(), QColor(0xff, 0xe5, 0x90));
+
+    QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 1);
+    QFrame *win = part.m_pageView->findChild<QFrame *>(QStringLiteral("AnnotWindow"));
+    QVERIFY(win);
+    QTextEdit *editor = win->findChild<QTextEdit *>();
+    QVERIFY(editor);
+    editor->setPlainText(QStringLiteral("Comment 1"));
+    QPushButton *postBtn = win->findChild<QPushButton *>(QStringLiteral("AnnotWindowPostBtn"));
+    QVERIFY(postBtn);
+    QTest::mouseClick(postBtn, Qt::LeftButton);
+    QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 0);
+
+    changeFirstAnnotationColorViaToolbar(2); // Cyan #9bf7fe
+    QCOMPARE(Okular::Settings::lastCommentColor(), QColor(0x9b, 0xf7, 0xfe));
+    QVERIFY(!Okular::Settings::lastHighlightColor().isValid());
+
+    part.m_document->removePageAnnotation(0, commentAnnot);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 0);
+
+    // 2. Add a plain highlight -> must still start with Adobe yellow (#ffe590), not Cyan
+    selectPopupButton(QStringLiteral("SelectionPopupHighlightBtn"));
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *hlAnnot = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(hlAnnot);
+    QCOMPARE(hlAnnot->style().color(), QColor(0xff, 0xe5, 0x90));
+
+    changeFirstAnnotationColorViaToolbar(1); // Green #a6f49e
+    QCOMPARE(Okular::Settings::lastHighlightColor(), QColor(0xa6, 0xf4, 0x9e));
+    QCOMPARE(Okular::Settings::lastCommentColor(), QColor(0x9b, 0xf7, 0xfe));
+
+    part.m_document->removePageAnnotation(0, hlAnnot);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 0);
+
+    // 3. New comment remembers Cyan (#9bf7fe)
+    selectPopupButton(QStringLiteral("SelectionPopupCommentBtn"));
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *commentAnnot2 = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(commentAnnot2);
+    QCOMPARE(commentAnnot2->style().color(), QColor(0x9b, 0xf7, 0xfe));
+
+    QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 1);
+    QPushButton *cancelBtn = part.m_pageView->findChild<QPushButton *>(QStringLiteral("AnnotWindowCancelBtn"));
+    QVERIFY(cancelBtn);
+    QTest::mouseClick(cancelBtn, Qt::LeftButton);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 0);
+
+    // 4. New plain highlight remembers Green (#a6f49e)
+    selectPopupButton(QStringLiteral("SelectionPopupHighlightBtn"));
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *hlAnnot2 = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(hlAnnot2);
+    QCOMPARE(hlAnnot2->style().color(), QColor(0xa6, 0xf4, 0x9e));
+
+    part.m_document->removePageAnnotation(0, hlAnnot2);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 0);
+
+    // 5. Underline remembers Pink (#ffb0c8) separately from StrikeOut (which stays default #e53935)
+    selectPopupButton(QStringLiteral("SelectionPopupUnderlineBtn"));
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *ulAnnot = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(ulAnnot);
+    QCOMPARE(ulAnnot->highlightType(), Okular::HighlightAnnotation::Underline);
+    QCOMPARE(ulAnnot->style().color(), QColor(0xe5, 0x39, 0x35));
+
+    changeFirstAnnotationColorViaToolbar(3); // Pink #ffb0c8
+    QCOMPARE(Okular::Settings::lastUnderlineColor(), QColor(0xff, 0xb0, 0xc8));
+
+    part.m_document->removePageAnnotation(0, ulAnnot);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 0);
+
+    selectPopupButton(QStringLiteral("SelectionPopupStrikeOutBtn"));
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *strikeAnnot = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(strikeAnnot);
+    QCOMPARE(strikeAnnot->highlightType(), Okular::HighlightAnnotation::StrikeOut);
+    QCOMPARE(strikeAnnot->style().color(), QColor(0xe5, 0x39, 0x35));
+
+    part.m_document->removePageAnnotation(0, strikeAnnot);
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 0);
+
+    selectPopupButton(QStringLiteral("SelectionPopupUnderlineBtn"));
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *ulAnnot2 = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(ulAnnot2);
+    QCOMPARE(ulAnnot2->style().color(), QColor(0xff, 0xb0, 0xc8));
 }
 
 } // namespace Okular

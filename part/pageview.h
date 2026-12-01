@@ -252,7 +252,9 @@ private:
     bool selectLineAt(const PageViewItem *pageItem, const QPoint &eventPos);
     void showSelectionPopup();
     void createAnnotationsFromTextSelection(Okular::HighlightAnnotation::HighlightType type, bool openComment);
-    void changeAnnotationColor(Okular::Annotation *annot, int pageNumber, const QColor &color);
+    QColor colorForNewAnnotation(Okular::HighlightAnnotation::HighlightType type, bool isComment) const;
+    void rememberAnnotationColor(const Okular::Annotation *annot, const QColor &color, bool isCommentContext = false);
+    void changeAnnotationColor(Okular::Annotation *annot, int pageNumber, const QColor &color, bool isCommentContext = false);
 
     void moveMagnifier(const QPoint p);
     void updateMagnifier(const QPoint p);
