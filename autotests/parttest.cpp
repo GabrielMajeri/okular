@@ -30,6 +30,8 @@
 #include <KActionCollection>
 #include <KActionMenu>
 #include <KConfigDialog>
+#include <KConfigGroup>
+#include <KSharedConfig>
 #include <KParts/OpenUrlArguments>
 
 #include <QAbstractItemModelTester>
@@ -131,6 +133,7 @@ private Q_SLOTS:
     void testSmartBrowseSelectionAndHighlightToolbar();
     void testCustomCommentColorPalette();
     void testSeparateRememberedAnnotationColors();
+    void testCrossInstanceAnnotationColorSyncAndMultiPageWindow();
 
 private:
     void simulateMouseSelection(double startX, double startY, double endX, double endY, QWidget *target);
@@ -2883,6 +2886,16 @@ void PartTest::testSmartBrowseSelectionAndHighlightToolbar()
     const QColor savedLastUnderline = Okular::Settings::lastUnderlineColor();
     const QColor savedLastStrikeOut = Okular::Settings::lastStrikeOutColor();
     const QColor savedLastSquiggly = Okular::Settings::lastSquigglyColor();
+    auto clearPersistedAnnotationColors = []() {
+        KSharedConfig::Ptr cfg = Okular::Settings::self()->sharedConfig();
+        KConfigGroup reviews(cfg, QStringLiteral("Reviews"));
+        reviews.deleteEntry(QStringLiteral("LastCommentColor"));
+        reviews.deleteEntry(QStringLiteral("LastHighlightColor"));
+        reviews.deleteEntry(QStringLiteral("LastUnderlineColor"));
+        reviews.deleteEntry(QStringLiteral("LastStrikeOutColor"));
+        reviews.deleteEntry(QStringLiteral("LastSquigglyColor"));
+        cfg->sync();
+    };
     auto restoreGuard = qScopeGuard([&]() {
         Okular::Settings::setLastCommentColor(savedLastComment);
         Okular::Settings::setLastHighlightColor(savedLastHighlight);
@@ -2890,8 +2903,10 @@ void PartTest::testSmartBrowseSelectionAndHighlightToolbar()
         Okular::Settings::setLastStrikeOutColor(savedLastStrikeOut);
         Okular::Settings::setLastSquigglyColor(savedLastSquiggly);
         Okular::Settings::self()->save();
+        clearPersistedAnnotationColors();
     });
     Okular::Settings::setLastHighlightColor(QColor());
+    clearPersistedAnnotationColors();
 
     Okular::Part part(nullptr, {});
     QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
@@ -2981,6 +2996,7 @@ void PartTest::testCustomCommentColorPalette()
     });
 
     Okular::Settings::self()->setDefaults();
+    Okular::Settings::self()->save();
 
     const QList<QColor> expectedAdobeDefaults = {
         QColor(0xff, 0xe5, 0x90),
@@ -3036,6 +3052,7 @@ void PartTest::testCustomCommentColorPalette()
 
     // Update KConfig palette and verify HighlightToolbarWidget & new highlights update live
     Okular::Settings::setCommentColorPalette({QStringLiteral("#ff5555"), QStringLiteral("#55aa55")});
+    Okular::Settings::self()->save();
     QVERIFY(QMetaObject::invokeMethod(&part, "slotNewConfig"));
 
     QFrame *hlToolbar = part.m_pageView->findChild<QFrame *>(QStringLiteral("HighlightToolbarWidget"));
@@ -3087,6 +3104,7 @@ void PartTest::testSeparateRememberedAnnotationColors()
     });
 
     Okular::Settings::self()->setDefaults();
+    Okular::Settings::self()->save();
 
     Okular::Part part(nullptr, {});
     QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
@@ -3229,6 +3247,85 @@ void PartTest::testSeparateRememberedAnnotationColors()
     auto *ulAnnot2 = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
     QVERIFY(ulAnnot2);
     QCOMPARE(ulAnnot2->style().color(), QColor(0xff, 0xb0, 0xc8));
+}
+
+void PartTest::testCrossInstanceAnnotationColorSyncAndMultiPageWindow()
+{
+    const QStringList savedPalette = Okular::Settings::commentColorPalette();
+    const QColor savedLastComment = Okular::Settings::lastCommentColor();
+    const QColor savedLastHighlight = Okular::Settings::lastHighlightColor();
+    const QColor savedLastUnderline = Okular::Settings::lastUnderlineColor();
+    const QColor savedLastStrikeOut = Okular::Settings::lastStrikeOutColor();
+    const QColor savedLastSquiggly = Okular::Settings::lastSquigglyColor();
+    auto restoreGuard = qScopeGuard([&]() {
+        Okular::Settings::setCommentColorPalette(savedPalette);
+        Okular::Settings::setLastCommentColor(savedLastComment);
+        Okular::Settings::setLastHighlightColor(savedLastHighlight);
+        Okular::Settings::setLastUnderlineColor(savedLastUnderline);
+        Okular::Settings::setLastStrikeOutColor(savedLastStrikeOut);
+        Okular::Settings::setLastSquigglyColor(savedLastSquiggly);
+        Okular::Settings::self()->save();
+    });
+
+    Okular::Settings::self()->setDefaults();
+    Okular::Settings::self()->save();
+
+    Okular::Part part(nullptr, {});
+    QVERIFY(openDocument(&part, QStringLiteral(KDESRCDIR "data/file2.pdf")));
+    part.widget()->resize(800, 600);
+    part.widget()->show();
+    if (qgetenv("KDECI_CANNOT_CREATE_WINDOWS") == "1") {
+        QSKIP("KDE CI can't create a window on this platform, skipping some gui tests");
+    }
+
+    QVERIFY(QTest::qWaitForWindowExposed(part.widget()));
+    part.m_document->setViewportPage(0);
+    QTimer *delayResizeEventTimer = part.m_pageView->findChildren<QTimer *>(QStringLiteral("delayResizeEventTimer")).at(0);
+    if (delayResizeEventTimer->isActive()) {
+        QTest::qWait(delayResizeEventTimer->interval() * 2);
+    }
+    QTRY_VERIFY(part.m_document->page(0)->hasPixmap(part.m_pageView));
+    QVERIFY(QMetaObject::invokeMethod(part.m_pageView, "slotSetMouseNormal"));
+
+    // Simulate a second Okular process updating LastCommentColor & CommentColorPalette on disk
+    // without touching this process's in-memory Okular::Settings singleton.
+    const QString cfgName = Okular::Settings::self()->sharedConfig()->name();
+    {
+        KSharedConfig::Ptr otherProcessCfg = KSharedConfig::openConfig(cfgName, KConfig::SimpleConfig);
+        KConfigGroup reviews(otherProcessCfg, QStringLiteral("Reviews"));
+        reviews.writeEntry(QStringLiteral("LastCommentColor"), QColor(0x33, 0xaa, 0x77));
+        reviews.writeEntry(QStringLiteral("CommentColorPalette"), QStringList{QStringLiteral("#33aa77"), QStringLiteral("#7733aa")});
+        otherProcessCfg->sync();
+    }
+    // Sanity check: in-memory singleton is still stale before creating the comment.
+    QVERIFY(!Okular::Settings::lastCommentColor().isValid());
+
+    const int width = part.m_pageView->horizontalScrollBar()->maximum() + part.m_pageView->viewport()->width();
+    const int height = part.m_pageView->verticalScrollBar()->maximum() + part.m_pageView->viewport()->height();
+    simulateMouseSelection(width * 0.22, height * 0.052, width * 0.7, height * 0.052, part.m_pageView->viewport());
+
+    QFrame *selPopup = part.m_pageView->findChild<QFrame *>(QStringLiteral("SelectionPopupWidget"));
+    QVERIFY(selPopup);
+    QTRY_VERIFY(selPopup->isVisible());
+    QToolButton *commentBtn = selPopup->findChild<QToolButton *>(QStringLiteral("SelectionPopupCommentBtn"));
+    QVERIFY(commentBtn);
+    QTest::mouseClick(commentBtn, Qt::LeftButton);
+
+    QTRY_COMPARE(part.m_document->page(0)->annotations().size(), 1);
+    auto *commentAnnot = dynamic_cast<Okular::HighlightAnnotation *>(part.m_document->page(0)->annotations().first());
+    QVERIFY(commentAnnot);
+    QCOMPARE(commentAnnot->style().color(), QColor(0x33, 0xaa, 0x77));
+    QCOMPARE(Okular::Settings::commentColorPalette(), (QStringList{QStringLiteral("#33aa77"), QStringLiteral("#7733aa")}));
+
+    QTRY_COMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 1);
+
+    // Adding an annotation on page 1 must NOT close/delete the open AnnotWindow on page 0.
+    auto *page1Hl = new Okular::HighlightAnnotation();
+    page1Hl->setHighlightType(Okular::HighlightAnnotation::Highlight);
+    page1Hl->setBoundingRectangle(Okular::NormalizedRect(0.1, 0.1, 0.3, 0.15));
+    page1Hl->style().setColor(QColor(0xff, 0xe5, 0x90));
+    part.m_document->addPageAnnotation(1, page1Hl);
+    QCOMPARE(part.m_pageView->findChildren<QFrame *>(QStringLiteral("AnnotWindow")).size(), 1);
 }
 
 } // namespace Okular
